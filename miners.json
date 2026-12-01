@@ -23,6 +23,7 @@
     { "address": "5FEQkKrDWbr6hXbYDgotTC8UafT1h2ahb3EjK1tNgnLox4ki", "endpoint": "https://m14.138-201-203-184.sslip.io" },
     { "address": "5Cm99adrc7guxVoT6YnC7LxUmmVgPamRsw9nVifRA9NUwDmd", "endpoint": "https://m14.floptest.xyz" },
     { "address": "5D4tnhPP2VNVQE8Buq8T2Vox8wUTdDG44MAz2A1BFqKtfsgG", "endpoint": "https://flop-miner-02.44165165.xyz" },
-    { "address": "5CSj4fym3Qa6eejsW7DaWNP7xQzjvRkifrvdV7YyYJLMszMD", "endpoint": "https://flop-miner-03.44165165.xyz" }
+    { "address": "5CSj4fym3Qa6eejsW7DaWNP7xQzjvRkifrvdV7YyYJLMszMD", "endpoint": "https://flop-miner-03.44165165.xyz" },
+    { "address": "5CDhNxRCrbEdbdXjWXE1pSjfTiEkAPSHMYw5wXDKpfX5WtZ6", "endpoint": "https://ipj-flop-miner.duckdns.org" }
   ]
 }
