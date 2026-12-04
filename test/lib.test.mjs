@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch,
+  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion
 } from "../lib.mjs";
 
 const A = "5FNcP6DJeVoxipbzDsv77sHPQQnB93JcRK4yWnA4857pnJhU";
@@ -249,4 +249,13 @@ test("chainCachingFetch answers repeated faucet /chain reads once per TTL; every
   clock += 61e3;
   await f(chain);
   assert.equal(calls.filter((c) => c === `GET ${chain}`).length, 3, "read again after the TTL");
+});
+
+test("newerVersion compares x.y.z numerically", () => {
+  assert.equal(newerVersion("0.2.0", "0.1.14"), true);
+  assert.equal(newerVersion("0.1.14", "0.1.13"), true);
+  assert.equal(newerVersion("0.1.14", "0.1.14"), false);
+  assert.equal(newerVersion("0.1.9", "0.1.14"), false);
+  assert.equal(newerVersion("1.0.0", "0.9.9"), true);
+  assert.equal(newerVersion("next", "0.1.0"), false);
 });

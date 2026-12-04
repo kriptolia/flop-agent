@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 1 Aralık 2026 · araç sürümü 0.1.13 · [English guide](GUIDE.md)
+Son güncelleme: 4 Aralık 2026 · araç sürümü 0.1.14 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -16,7 +16,7 @@ Son güncelleme: 1 Aralık 2026 · araç sürümü 0.1.13 · [English guide](GUI
 
 ## Hızlı başlangıç
 
-Cüzdan dosyan yoksa önce 1. adımı yap: [DID Studio](https://kriptolia.github.io/technocore-did-studio/) ile 2 dakika. Aracı henüz indirmediysen 2. adıma bak, Node.js kurulu değilse 0. adıma.
+Cüzdan dosyan yoksa önce 1. adımı yap: [DID Studio](https://kriptolia.github.io/technocore-did-studio/) ile 2 dakika. Aracı henüz indirmediysen 2. adıma bak, Node.js kurulu değilse 0. adıma. Aracı daha önce indirdiysen önce güncelle (9. adım); yeni sürüm çıkınca araç da kendisi haber verir.
 
 Mac (Terminal):
 
@@ -188,6 +188,7 @@ Bir şeyi yanlış yazarsan araç hiç para harcamadan durur ve neyin yanlış o
 | `--model` | Yalnız bu modeli sunan miner'lar (ör. `qwen/qwen3-8b`) | yazma |
 | `--claim` | Bakiye azalınca faucet'ten kendisi ister (değer almaz) | isteğe bağlı |
 | `--yes` | "Başlansın mı?" diye sormadan başlar (değer almaz) | isteğe bağlı |
+| `--ignore-fees` | Ağ ücretleri yüksekken de harcar (değer almaz) | kullanma |
 | `--lang en` | İngilizce çıktı | — |
 
 Nasıl birlikte çalışırlar: Araç her miner'ın istediği tutarı öğrenir. İstenen tutar `--per-session`'dan azsa yine `--per-session` kadar öder; fazlaysa `--max-per-session`'a kadar öder; daha fazlasını isteyen miner'ı atlar. `--budget` dolunca ya da `--sessions` sayısına ulaşınca durur.
@@ -220,9 +221,9 @@ Yalnız Qwen3-8B miner'ları, sormadan başla, bakiye azalınca faucet'ten iste:
 node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 9 --sessions 9 --model qwen/qwen3-8b --yes --claim
 ```
 
-- Kasım 2026 sonunda miner'ların çoğu oturum başına en az 0,9–3 FLOP istiyor. 1 FLOP sınırıyla yeterince miner var. Daha az ödemek istersen uygun miner sayısı düşer; `miners` sana en ucuzunu ve gereken sınırı söyler.
+- Aralık 2026 başında 1 FLOP ve altında isteyen miner çok az; ağ ücretleri yükselince miner'ların çoğu en düşük tutarı birkaç FLOP'a çıkardı. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir). 1 FLOP'luk miner meşgulse birkaç dakika sonra tekrar dene.
 - Araç miner'ın istediğinden fazlasını ödemez ve senin sınırını aşmaz.
-- İşlem ücretleri bütçeye dahil değildir: oturum başına ~0,01 FLOP; takılan bir kanalın iadesi ayrıca ~0,02 FLOP.
+- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). Araç harcamaya başlamadan güncel ücreti yazar. Bir oturumun ücreti ödemesinin dörtte birini geçerse uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
 - Bir oturuma ödediğin tutarın ~%85'i miner'a, kalanı ağın validator ve denetim ücretlerine gider. Araç özette ödediğin tutarın tamamını "Harcanan" diye gösterir.
 
 ## 8. Durum ve kurtarma
@@ -237,8 +238,38 @@ node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait
 
 Araç her kanalı açmadan önce bilgisayarındaki bir kayıt defterine yazar (`~/.kriptolia-flop-agent`), böylece hiçbir kanal unutulmaz. Bu klasörü paylaşma.
 
+## 9. Güncelleme
+
+Yeni sürüm çıkınca araç komutun sonunda "Yeni sürüm var" diye yazar. FLOP ağı güncellenip aracın eski sürümü çalışamazsa da "FLOP ağı güncellendi … Aracı güncelle" der. İkisinde de:
+
+Mac (Terminal), tek komut:
+
+```
+cd ~/Downloads && curl -fsSL -o flop-agent-main.zip https://github.com/kriptolia/flop-agent/archive/refs/heads/main.zip && unzip -oq flop-agent-main.zip && cd flop-agent-main && npm install && node kfa.mjs --version
+```
+
+Son satırda yeni sürüm numarasını görmelisin. Komut aracı `~/Downloads/flop-agent-main` klasörünün üstüne yazar; ilk kurulumda başka bir klasör kullandıysan bundan sonra bu klasörü kullan.
+
+Windows:
+
+1. [github.com/kriptolia/flop-agent](https://github.com/kriptolia/flop-agent) → "Code" → "Download ZIP".
+2. Zip'e sağ tıkla → "Tümünü ayıkla" → hedef olarak eski klasörü seç (genelde `İndirilenler\flop-agent-main`) → "Ayıkla". Aynı adlı dosyalar sorulursa "Hedefteki dosyaları değiştir".
+3. `kfa.mjs` dosyasının olduğu klasörde adres çubuğuna `cmd` yaz, Enter, sonra:
+
+```
+npm install
+node kfa.mjs --version
+```
+
+- Cüzdan dosyan (`flop-wallet-….json`) ve kayıt defterin (`~/.kriptolia-flop-agent`) araç klasörünün dışında durur; güncelleme onlara dokunmaz.
+- Eski klasörü silmene gerek yok, üzerine yazmak yeterli. Cüzdan dosyanı araç klasörünün içine koyduysan klasörü hiç silme.
+- Araç yeni sürümü 6 saatte bir GitHub'a bakarak öğrenir. Bunu kapatmak istersen `KFA_NO_UPDATE_CHECK=1` ortam değişkenini kullan.
+
 ## Sık karşılaşılanlar
 
+- **"FLOP ağı güncellendi ve aracın bu sürümü yeni ağla çalışamıyor"**: FLOP ağın çalışma sürümünü yükseltti; aracın eski sürümü yeni ağı tanımıyor. Aracı güncelle (9. adım), sonra komutu yeniden çalıştır. Kanallardaki paran güvende; yarım kalan kanal varsa güncel sürümle `recover --wait` çalıştır.
+- **"Yeni sürüm var"**: aracın yeni sürümü yayında. 9. adımla güncelle.
+- **"Ağ ücretleri şu an çok yüksek"**: ağ yoğun; bir oturumun işlem ücreti ödemesinin dörtte birini geçiyor. Birkaç saat sonra tekrar dene. Yine de harcamak istersen "Başlansın mı?" sorusuna e yaz; `--yes` ile çalışıyorsan komutun sonuna `--ignore-fees` ekle.
 - **"Şu an ödeme yapılabilecek uygun miner yok"**: birkaç dakika sonra tekrar dene. Sınırın düşükse ekranda yazan `--max-per-session` değerini kullan.
 - **"FLOPScan şu an yanıt vermiyor"**: explorer geçici olarak kapalı; araç veri olmadan ödeme yapmaz. Biraz sonra tekrar dene.
 - **"Ağ blokları geç kesinleştiriyor"**: zincir yavaş; araç kendisi bekler.
@@ -264,7 +295,7 @@ Araç her kanalı açmadan önce bilgisayarındaki bir kayıt defterine yazar (`
 - Kendi miner'ına yaptığın harcama sayılmaz. Aynı kişinin kontrolündeki cüzdanlar tek katılımcı sayılır; çok cüzdan açmak işe yaramaz.
 - İşlem ücretleri sayılmaz; sayılan, miner'a kesinleşen ödeme.
 - FLOP hiçbir zaman seed phrase, depozito ya da ödeme istemez. Resmî linkler yalnızca flop.finance/official sayfasında.
-- Anahtarın ve parolan bilgisayarından çıkmaz. Araç yalnız şunlarla konuşur: FLOP RPC, FLOPScan, miner uç noktaları, gateway model listesi, GitHub (operatörlerin paylaştığı miner listesi) ve `claim` sırasında faucet.
+- Anahtarın ve parolan bilgisayarından çıkmaz. Araç yalnız şunlarla konuşur: FLOP RPC, FLOPScan, miner uç noktaları, gateway model listesi, GitHub (operatörlerin paylaştığı miner listesi ve 6 saatte bir yeni sürüm kontrolü) ve `claim` sırasında faucet.
 - Kod açık: istediğin her satırı okuyabilirsin.
 
 Bu rehber ve araç KriptoliaTR tarafından hazırlandı; FLOP Labs ile bağlantılı değildir. Airdrop garantisi değildir: payı harcaman belirler.

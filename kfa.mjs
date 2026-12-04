@@ -18,10 +18,10 @@ import * as sdk from "@flop-labs/sdk";
 import {
   TESTNET_GENESIS, PROMPTS, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
   summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
-  parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch,
+  parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.13";
+export const VERSION = "0.1.14";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -45,6 +45,13 @@ const MAX_FINALITY_LAG = 30n;
 const PENDING = ["prepared", "failed", "settling"];
 const RECOVERY_CALLS = ["timeout", "expireForceOpen", "finalize"];
 const DEFAULT_PRICE = { flopPerGn: parseFlop("0.00000002"), gnPerToken: 30n };
+// New-version notice: the package.json on GitHub main, read at most once every 6 hours (KFA_NO_UPDATE_CHECK=1 or
+// --no-github turn it off).
+const UPDATE_URL = "https://api.github.com/repos/kriptolia/flop-agent/contents/package.json?ref=main";
+const UPDATE_CHECK_MS = 6 * 3600e3;
+const UPDATE_WAIT_MS = 3000;
+// Network fee probe: a signed transaction of about a channel open's size. A session sends about two (open and close).
+const FEE_SAMPLE_BYTES = 400;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const UA = `kriptolia-flop-agent/${VERSION}`;
 
@@ -173,6 +180,46 @@ export async function freeBalance(api, address) {
   const free = BigInt(acc.data.free.toString());
   const frozen = acc.data.frozen === undefined ? 0n : BigInt(acc.data.frozen.toString());
   return free > frozen ? free - frozen : 0n;
+}
+
+/**
+ * What one ordinary signed transaction costs on the network right now (a FEE_SAMPLE_BYTES remark from this
+ * account, priced by the chain with its current fee multiplier), or null when the chain cannot say.
+ */
+export async function txFeeNow(api, address) {
+  try {
+    const info = await api.tx.system.remark(new Uint8Array(FEE_SAMPLE_BYTES)).paymentInfo(address);
+    const fee = BigInt(info.partialFee.toString());
+    return fee > 0n ? fee : null;
+  } catch {
+    return null;
+  }
+}
+
+const updateCacheFile = () => join(stateDir(), "update-check.json");
+
+/** The newest released version on GitHub (cached for UPDATE_CHECK_MS), or null when unknown. Never throws. */
+export async function latestVersion() {
+  try {
+    const cached = JSON.parse(readFileSync(updateCacheFile(), "utf8"));
+    if (typeof cached.version === "string" && deps.now() - cached.checkedAt < UPDATE_CHECK_MS) return cached.version;
+  } catch {
+    // No cache yet, or an unreadable one: ask GitHub.
+  }
+  try {
+    const res = await deps.fetch(UPDATE_URL, {
+      headers: { accept: "application/vnd.github.raw+json", "user-agent": UA },
+      signal: AbortSignal.timeout(UPDATE_WAIT_MS + 2000),
+    });
+    if (res.ok === false) return null;
+    const version = JSON.parse(await res.text())?.version;
+    if (typeof version !== "string" || /^\d+\.\d+\.\d+$/.test(version) === false) return null;
+    mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(updateCacheFile(), JSON.stringify({ version, checkedAt: deps.now() }));
+    return version;
+  } catch {
+    return null;
+  }
 }
 
 /** One JSON file per wallet: every channel before its open is submitted, and an unsettled faucet nonce. */
@@ -1050,12 +1097,32 @@ async function cmdSpend(opts, t, lang) {
         // Left for `recover`.
       }
     }
+    // Network fees go up and down with load (from ~0.01 to over 1 FLOP a session). They are shown before anything is
+    // paid; while one session's fees (about two transactions) would exceed a quarter of its payment, an unattended run
+    // (--yes) does not start and no run goes on, unless the user accepted them (--ignore-fees or "e" at the prompt).
+    let ignoreFees = opts["ignore-fees"] === true;
+    let reserve = FEE_RESERVE;
+    const feesNow = async () => {
+      const fee = await txFeeNow(client.api, pair.address);
+      if (fee === null) return null;
+      reserve = maxBig(FEE_RESERVE, 3n * fee); // the open, the close and one refund
+      return { fee, session: 2n * fee, high: 2n * fee * 4n > s.perSession };
+    };
     const balanceNow = async () => {
       const balance = await freeBalance(client.api, pair.address);
-      return { balance, available: balance > FEE_RESERVE ? balance - FEE_RESERVE : 0n };
+      return { balance, available: balance > reserve ? balance - reserve : 0n };
     };
     const startBalance = await freeBalance(client.api, pair.address);
     log(t("balance", { free: formatFlop(startBalance) }));
+    const fees = await feesNow();
+    if (fees !== null) log(t("feeNow", { tx: formatFlop(fees.fee, 4), session: formatFlop(fees.session, 4) }));
+    if (fees?.high && ignoreFees === false) {
+      log(t("feeHigh"));
+      if (opts.yes === true) {
+        log(t("feeHighYes"));
+        return;
+      }
+    }
     if (opts.yes !== true) {
       const ok = await confirm(t("plan", {
         budget: formatFlop(s.budget, 4), per: formatFlop(s.perSession, 4), max: formatFlop(maxBig(s.perSession, s.maxPerSession), 4), sessions: s.sessions,
@@ -1064,6 +1131,7 @@ async function cmdSpend(opts, t, lang) {
         log(t("aborted"));
         return;
       }
+      if (fees?.high) ignoreFees = true; // seen and accepted
     }
     const candidates = await loadCandidates(opts, t);
     const catalog = await loadCatalog();
@@ -1073,12 +1141,21 @@ async function cmdSpend(opts, t, lang) {
     let failed = 0;
     let failStreak = 0;
     let idleRounds = 0;
+    let firstRound = true;
     for (let n = 1; n <= s.sessions;) {
       const remaining = s.budget - spent;
       if (remaining < s.perSession) {
         log(t("budgetDone", { spent: formatFlop(spent, 4), budget: formatFlop(s.budget, 4) }));
         break;
       }
+      if (firstRound === false && ignoreFees === false) {
+        const now = await feesNow();
+        if (now?.high) {
+          log(t("feeRose", { session: formatFlop(now.session, 4) }));
+          break;
+        }
+      }
+      firstRound = false;
       let { balance, available } = await balanceNow();
       if (available < s.perSession && opts.claim === true) {
         if (await claimGrant(pair, journal, t)) {
@@ -1087,7 +1164,7 @@ async function cmdSpend(opts, t, lang) {
         ({ balance, available } = await balanceNow());
       }
       if (available < s.perSession) {
-        log(t("lowBalance", { free: formatFlop(balance, 4), need: formatFlop(s.perSession + FEE_RESERVE, 4) }));
+        log(t("lowBalance", { free: formatFlop(balance, 4), need: formatFlop(s.perSession + reserve, 4) }));
         break;
       }
       if (await waitForFinality(client.api, t) === false) break;
@@ -1216,6 +1293,20 @@ export async function main(argv) {
     return 2;
   }
   opts.rpc = typeof opts.rpc === "string" ? opts.rpc : RPC_DEFAULT;
+  // Asked in the background while the command runs; said at the end, also after an error.
+  const checkUpdate = ["miners", "status", "claim", "spend", "recover"].includes(command) && opts.help !== true && opts.version !== true
+    && opts["no-github"] !== true && process.env.KFA_NO_UPDATE_CHECK === undefined;
+  const update = checkUpdate ? latestVersion() : Promise.resolve(null);
+  const code = await runCommand(command, opts, t, lang);
+  const latest = await Promise.race([update, new Promise((resolve) => setTimeout(() => resolve(null), UPDATE_WAIT_MS).unref())]);
+  if (latest !== null && newerVersion(latest, VERSION)) {
+    log();
+    log(t("updateAvailable", { latest, current: VERSION }));
+  }
+  return code;
+}
+
+async function runCommand(command, opts, t, lang) {
   try {
     await cryptoWaitReady();
     if (opts.version === true || command === "version") log(VERSION);
@@ -1235,7 +1326,11 @@ export async function main(argv) {
     return 0;
   } catch (error) {
     const message = String(error?.message ?? error);
-    console.error(`${t("errorPrefix")}${/RPC unreachable/i.test(message) ? t("rpcUnreachable", { rpc: opts.rpc }) : message}`);
+    let text = message;
+    // FLOP upgraded the network and this SDK does not know the new runtime: only a newer tool helps.
+    if (error?.code === "RUNTIME_INCOMPATIBLE" || /Unsupported runtime spec version/i.test(message)) text = t("runtimeIncompatible", { version: VERSION });
+    else if (/RPC unreachable/i.test(message)) text = t("rpcUnreachable", { rpc: opts.rpc });
+    console.error(`${t("errorPrefix")}${text}`);
     return 1;
   }
 }

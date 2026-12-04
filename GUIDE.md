@@ -1,7 +1,7 @@
 # Free FLOP Testnet Farming – Full Agent Guide
 
 KriptoliaTR · Earning on the FLOP testnet as an agent with Kriptolia FLOP Agent, end to end.
-Last updated: 1 December 2026 · tool version 0.1.13 · [Türkçe rehber](REHBER.md)
+Last updated: 4 December 2026 · tool version 0.1.14 · [Türkçe rehber](REHBER.md)
 
 ## What are we doing?
 
@@ -16,7 +16,7 @@ Last updated: 1 December 2026 · tool version 0.1.13 · [Türkçe rehber](REHBER
 
 ## Quick start
 
-No wallet file yet? Do step 1 first: [DID Studio](https://kriptolia.github.io/technocore-did-studio/), 2 minutes. Tool not downloaded yet? See step 2. Node.js not installed? See step 0.
+No wallet file yet? Do step 1 first: [DID Studio](https://kriptolia.github.io/technocore-did-studio/), 2 minutes. Tool not downloaded yet? See step 2. Node.js not installed? See step 0. Downloaded the tool before? Update it first (step 9); the tool also tells you when a new version is out.
 
 Mac (Terminal):
 
@@ -188,6 +188,7 @@ If you mistype something, the tool stops without spending anything and says what
 | `--model` | Only miners serving this model (e.g. `qwen/qwen3-8b`) | leave out |
 | `--claim` | Asks the faucet by itself when the balance runs low (no value) | optional |
 | `--yes` | Starts without asking "Start?" (no value) | optional |
+| `--ignore-fees` | Spends even while network fees are high (no value) | leave out |
 | `--lang en` | English output | use it |
 
 How they work together: the tool learns what each miner asks. If that is less than `--per-session`, it still pays `--per-session`; if it is more, it pays up to `--max-per-session`; a miner asking more than that is skipped. It stops when `--budget` is used up or `--sessions` is reached.
@@ -220,9 +221,9 @@ Only Qwen3-8B miners, start without asking, claim from the faucet when the balan
 node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 9 --sessions 9 --model qwen/qwen3-8b --yes --claim --lang en
 ```
 
-- At the end of November 2026 most miners ask at least 0.9–3 FLOP per session. With a 1 FLOP cap there are enough miners. If you want to pay less, fewer miners qualify; `miners` tells you the cheapest one and the cap it needs.
+- In early December 2026 very few miners ask 1 FLOP or less; when network fees rose, most miners raised their minimum to a few FLOP. When none fits under your cap, the tool names the cheapest one and the cap it needs (`miners` shows it too). If the 1 FLOP miner is busy, try again in a few minutes.
 - The tool never pays more than the miner asks and never goes over your cap.
-- Fees are not part of the budget: ~0.01 FLOP per session, plus ~0.02 FLOP to refund a stuck channel.
+- Fees are not part of the budget and change with network load: ~0.01–0.05 FLOP per session when the network is calm, over 1 FLOP when it is busy (on 4 December one transaction cost about 1 FLOP). The tool shows the current fee before it spends. If one session's fees exceed a quarter of its payment it warns you; with `--yes` it then does not start (add `--ignore-fees` to spend anyway). While fees are high, waiting is better.
 - About 85% of what you pay for a session goes to the miner; the rest goes to the network's validator and audit fees. The summary shows the whole amount you paid as "Spent".
 
 ## 8. Status and recovery
@@ -237,8 +238,38 @@ node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait --lang 
 
 The tool writes every channel to a journal on your computer before opening it (`~/.kriptolia-flop-agent`), so no channel is ever forgotten. Do not share that folder.
 
+## 9. Updating
+
+When a new version is out, the tool says "A new version is out" at the end of a command. If FLOP upgrades the network and the old version cannot work with it, it says "FLOP upgraded the network … Update the tool". Either way:
+
+Mac (Terminal), one command:
+
+```
+cd ~/Downloads && curl -fsSL -o flop-agent-main.zip https://github.com/kriptolia/flop-agent/archive/refs/heads/main.zip && unzip -oq flop-agent-main.zip && cd flop-agent-main && npm install && node kfa.mjs --version
+```
+
+The last line should show the new version number. The command writes the tool over the `~/Downloads/flop-agent-main` folder; if you installed it somewhere else before, use this folder from now on.
+
+Windows:
+
+1. [github.com/kriptolia/flop-agent](https://github.com/kriptolia/flop-agent) → "Code" → "Download ZIP".
+2. Right-click the zip → "Extract All" → choose the old folder as the destination (usually `Downloads\flop-agent-main`) → "Extract". If asked about files with the same name, choose "Replace the files in the destination".
+3. In the folder that holds `kfa.mjs`, type `cmd` in the address bar, press Enter, then:
+
+```
+npm install
+node kfa.mjs --version
+```
+
+- Your wallet file (`flop-wallet-….json`) and your journal (`~/.kriptolia-flop-agent`) live outside the tool folder; updating does not touch them.
+- No need to delete the old folder; writing over it is enough. If you put your wallet file inside the tool folder, never delete the folder.
+- The tool learns about new versions by asking GitHub every 6 hours. To turn this off, set the `KFA_NO_UPDATE_CHECK=1` environment variable.
+
 ## Common messages
 
+- **"FLOP upgraded the network and this version of the tool cannot work with it"**: FLOP upgraded the network's runtime and the old version of the tool does not know it. Update the tool (step 9), then run the command again. The money in your channels is safe; if a channel is half-done, run `recover --wait` with the new version.
+- **"A new version is out"**: a new version of the tool is published. Update with step 9.
+- **"Network fees are very high right now"**: the network is busy; one session's fees exceed a quarter of its payment. Try again a few hours later. To spend anyway, answer y to "Start?"; with `--yes`, add `--ignore-fees` to the command.
 - **"No suitable miner to pay right now"**: try again in a few minutes. If your cap is low, use the `--max-per-session` value shown on screen.
 - **"FLOPScan is not answering"**: the explorer is briefly down; the tool does not pay without data. Try again a bit later.
 - **"The network is finalizing blocks late"**: the chain is slow; the tool waits by itself.
@@ -264,7 +295,7 @@ The tool writes every channel to a journal on your computer before opening it (`
 - Spending on your own miner does not count. Wallets under one person's control count as one participant; many wallets do not help.
 - Fees do not count; what counts is a settled payment to a miner.
 - FLOP never asks for a seed phrase, a deposit or a payment. Official links are only on flop.finance/official.
-- Your key and password never leave your computer. The tool talks only to the FLOP RPC, FLOPScan, miner endpoints, the gateway model list, GitHub (the miner list operators shared) and, for `claim`, the faucet.
+- Your key and password never leave your computer. The tool talks only to the FLOP RPC, FLOPScan, miner endpoints, the gateway model list, GitHub (the miner list operators shared, and a new-version check every 6 hours) and, for `claim`, the faucet.
 - The code is open: you can read every line.
 
 This guide and the tool are made by KriptoliaTR and are not affiliated with FLOP Labs. Not an airdrop guarantee: your spending decides your share.

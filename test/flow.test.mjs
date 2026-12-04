@@ -820,3 +820,82 @@ test("claim --retry-minutes stops at once when Cloudflare blocks the connection 
   assert.equal(w.calls.filter((c) => c[0] === "claim").length, 1, "no retry into a block");
   assert.doesNotMatch(out, /ulaşılamadı \(/);
 });
+
+const feeProbe = (fees) => ({ system: { remark: () => ({ paymentInfo: async () => ({ partialFee: fees.length > 1 ? fees.shift() : fees[0] }) }) } });
+
+test("spend: shows the network fee; high fees stop an unattended run, --ignore-fees goes ahead, rising fees stop the next session", async () => {
+  const high = world();
+  high.api.tx = feeProbe([parseFlop("0.5")]);
+  const a = await run(high, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.1", "--sessions", "2"]);
+  assert.equal(a.code, 0, a.out);
+  assert.match(a.out, /Ağ ücreti şu an: işlem başına ~0\.5000 FLOP, oturum başına ~1\.0000 FLOP/);
+  assert.match(a.out, /Ağ ücretleri şu an çok yüksek/);
+  assert.match(a.out, /--ignore-fees ekle/);
+  assert.equal(high.calls.filter((c) => c[0] === "session").length, 0, "nothing is opened while fees are this high");
+
+  const b = await run(high, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.1", "--sessions", "2", "--ignore-fees"]);
+  assert.equal(b.code, 0, b.out);
+  assert.doesNotMatch(b.out, /çok yüksek/);
+  assert.equal(high.calls.filter((c) => c[0] === "session").length, 2, b.out);
+
+  const rising = world();
+  rising.api.tx = feeProbe([parseFlop("0.001"), parseFlop("0.4")]);
+  const c = await run(rising, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.2", "--sessions", "3"]);
+  assert.equal(c.code, 0, c.out);
+  assert.match(c.out, /oturum başına ~0\.0020 FLOP/);
+  assert.match(c.out, /Ağ ücretleri yükseldi \(oturum başına ~0\.8000 FLOP\); harcama durduruldu/);
+  assert.equal(rising.calls.filter((x) => x[0] === "session").length, 1, c.out);
+
+  const low = world();
+  low.api.tx = feeProbe([parseFlop("0.001")]);
+  const d = await run(low, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.1", "--sessions", "2", "--lang", "en"]);
+  assert.match(d.out, /Network fee right now: ~0\.0010 FLOP per transaction, ~0\.0020 FLOP per session/);
+  assert.doesNotMatch(d.out, /very high/);
+  assert.equal(low.calls.filter((x) => x[0] === "session").length, 2, d.out);
+});
+
+test("a newer version on GitHub is announced after the command, checked at most every 6 hours, and can be turned off", async () => {
+  const w = world();
+  let asked = 0;
+  const base = w.deps.fetch;
+  w.deps.fetch = async (url, init) => {
+    if (String(url) === "https://api.github.com/repos/kriptolia/flop-agent/contents/package.json?ref=main") {
+      asked++;
+      assert.equal(init.headers.accept, "application/vnd.github.raw+json");
+      return new Response(JSON.stringify({ name: "kriptolia-flop-agent", version: "0.2.0" }), { status: 200 });
+    }
+    return base(url, init);
+  };
+  const one = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(one.code, 0, one.out);
+  assert.match(one.out, /Yeni sürüm var: 0\.2\.0 \(sende 0\.1\.14\)\. Güncellemek için rehberde 9\. adım/);
+  const two = await run(w, ["status", "--keystore", keystore, "--lang", "en"]);
+  assert.match(two.out, /A new version is out: 0\.2\.0 \(you have 0\.1\.14\)/);
+  assert.equal(asked, 1, "cached for 6 hours");
+  w.clock.ms += 7 * 3600e3;
+  await run(w, ["status", "--keystore", keystore]);
+  assert.equal(asked, 2, "asked again after 6 hours");
+  process.env.KFA_NO_UPDATE_CHECK = "1";
+  try {
+    w.clock.ms += 7 * 3600e3;
+    const off = await run(w, ["status", "--keystore", keystore]);
+    assert.doesNotMatch(off.out, /Yeni sürüm/);
+    assert.equal(asked, 2);
+  } finally {
+    delete process.env.KFA_NO_UPDATE_CHECK;
+  }
+  const quiet = await run(world(), ["status", "--keystore", keystore, "--no-github"]);
+  assert.doesNotMatch(quiet.out, /Yeni sürüm/);
+});
+
+test("a network runtime this SDK does not know is explained: update the tool", async () => {
+  const w = world();
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async () => {
+    throw Object.assign(new Error("Unsupported runtime spec version 1014099; qualified spec versions are 1014042, 1014047. Upgrade @flop-labs/sdk to a release supporting this runtime."), { code: "RUNTIME_INCOMPATIBLE" });
+  } } };
+  const { code, out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github"]);
+  assert.equal(code, 1);
+  assert.match(out, /Hata: FLOP ağı güncellendi ve aracın bu sürümü \(0\.1\.14\) yeni ağla çalışamıyor\. Aracı güncelle \(rehberde 9\. adım\)/);
+  assert.match(out, /REHBER\.md#9-güncelleme/);
+  assert.equal(w.calls.length, 0);
+});

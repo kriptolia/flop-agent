@@ -55,7 +55,19 @@ export function parseArgs(argv) {
 export const KNOWN_OPTIONS = [
   "keystore", "budget", "per-session", "max-per-session", "sessions", "model", "prompt", "max-tokens", "claim",
   "allow-unproven", "no-wait", "no-github", "send", "wait", "yes", "lang", "rpc", "limit", "pause", "help", "version", "all", "retry-minutes",
+  "ignore-fees",
 ];
+
+/** True when version `a` (x.y.z) is newer than `b`. */
+export function newerVersion(a, b) {
+  const parts = (v) => String(v).split(".").map((x) => Number.parseInt(x, 10));
+  const [x, y] = [parts(a), parts(b)];
+  if (x.length !== 3 || y.length !== 3 || [...x, ...y].some((n) => Number.isInteger(n) === false)) return false;
+  for (let i = 0; i < 3; i++) {
+    if (x[i] !== y[i]) return x[i] > y[i];
+  }
+  return false;
+}
 
 /** Option names the tool does not know (usually a typo), each as "--name". */
 export function unknownOptions(opts) {
@@ -284,11 +296,13 @@ Seçenekler:
   --all                     elenen miner'ları tek tek göster
   --retry-minutes <dk>      claim: faucet meşgulse bu kadar dakika boyunca dakikada bir dener (en çok 180)
   --no-wait                 spend: takılan kanalın iadesini bekleme (sonra recover)
+  --ignore-fees             spend: ağ ücretleri yüksekken de harca (normalde --yes ile başlamaz)
   --send                    recover: iadeyi gönder (yoksa yalnız gösterir)
   --wait                    recover: süre dolana kadar bekleyip iadeyi gönder
   --yes                     onay sormadan başla
   --lang en                 İngilizce çıktı
-İşlem ücretleri (oturum başına ~0,01 FLOP) bütçeye dahil değildir.
+İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir; spend başlamadan güncel ücreti gösterir.
+Yeni sürüm çıkınca araç haber verir (GitHub'a 6 saatte bir bakar; kapatmak için KFA_NO_UPDATE_CHECK=1).
 Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişkeni).`,
     connecting: "Ağa bağlanılıyor: {rpc}",
     wallet: "Cüzdan: {address}",
@@ -379,6 +393,12 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     faucetPending: "Faucet: sonucu belirsiz bir istek var (nonce {nonce}); claim aynı isteği tekrarlar.",
     needKeystore: "--keystore gerekli: DID Studio'dan indirilen flop-wallet-*.json dosyası.",
     errorPrefix: "Hata: ",
+    runtimeIncompatible: "FLOP ağı güncellendi ve aracın bu sürümü ({version}) yeni ağla çalışamıyor. Aracı güncelle (rehberde 9. adım): https://github.com/kriptolia/flop-agent/blob/main/REHBER.md#9-güncelleme",
+    updateAvailable: "Yeni sürüm var: {latest} (sende {current}). Güncellemek için rehberde 9. adım: https://github.com/kriptolia/flop-agent/blob/main/REHBER.md#9-güncelleme",
+    feeNow: "Ağ ücreti şu an: işlem başına ~{tx} FLOP, oturum başına ~{session} FLOP (ödemeye ek).",
+    feeHigh: "Ağ ücretleri şu an çok yüksek: bir oturumun ücreti ödemesinin dörtte birinden fazla. Ücretler düşünce harcamak daha iyi.",
+    feeHighYes: "--yes ile çalışırken ücretler bu kadar yüksekken harcama başlatılmadı. Yine de harcamak için komutun sonuna --ignore-fees ekle.",
+    feeRose: "Ağ ücretleri yükseldi (oturum başına ~{session} FLOP); harcama durduruldu. Ücretler düşünce yeniden çalıştır (ya da --ignore-fees ekle).",
     badOption: "Anlaşılmayan seçenek: {names}. Yazımı kontrol et; seçenek adı iki tireyle başlar (ör. --max-per-session 3). Tüm seçenekler: node kfa.mjs --help",
     badExtra: "Komutta anlaşılmayan kelime var: {words}. Her seçenek adı iki tireyle başlar ve tek değer alır (ör. --budget 5); --prompt metnini tırnak içine yaz.",
     badAmount: "{name} için bir FLOP tutarı yaz, ör. 3 ya da 0.9 (yazılan: \"{value}\").",
@@ -451,11 +471,13 @@ Options:
   --all                     show every skipped miner
   --retry-minutes <min>     claim: while the faucet is busy, keep trying about once a minute for this many minutes (at most 180)
   --no-wait                 spend: do not wait to refund a stuck channel (run recover later)
+  --ignore-fees             spend: spend even while network fees are high (otherwise --yes does not start)
   --send                    recover: submit (otherwise only shows)
   --wait                    recover: wait until refundable, then submit
   --yes                     start without asking
   --lang tr                 Turkish output
-Transaction fees (~0.01 FLOP per session) are not part of the budget.
+Transaction fees are not part of the budget and change with network load; spend shows the current fee before it starts.
+The tool tells you when a new version is out (it asks GitHub every 6 hours; KFA_NO_UPDATE_CHECK=1 turns this off).
 The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environment variable).`,
     connecting: "Connecting: {rpc}",
     wallet: "Wallet: {address}",
@@ -546,6 +568,12 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     faucetPending: "Faucet: a request with an unknown outcome exists (nonce {nonce}); claim repeats it.",
     needKeystore: "--keystore is required: the flop-wallet-*.json file from DID Studio.",
     errorPrefix: "error: ",
+    runtimeIncompatible: "FLOP upgraded the network and this version of the tool ({version}) cannot work with it. Update the tool (step 9 of the guide): https://github.com/kriptolia/flop-agent/blob/main/GUIDE.md#9-updating",
+    updateAvailable: "A new version is out: {latest} (you have {current}). To update, see step 9 of the guide: https://github.com/kriptolia/flop-agent/blob/main/GUIDE.md#9-updating",
+    feeNow: "Network fee right now: ~{tx} FLOP per transaction, ~{session} FLOP per session (on top of the payment).",
+    feeHigh: "Network fees are very high right now: one session's fees exceed a quarter of its payment. It is better to spend once fees fall.",
+    feeHighYes: "With --yes, no spending was started while fees are this high. To spend anyway, add --ignore-fees to the command.",
+    feeRose: "Network fees rose (~{session} FLOP per session); spending stopped. Run again once fees fall (or add --ignore-fees).",
     badOption: "Unknown option: {names}. Check the spelling; option names start with two dashes (e.g. --max-per-session 3). All options: node kfa.mjs --help --lang en",
     badExtra: "The command has words the tool does not understand: {words}. Each option name starts with two dashes and takes one value (e.g. --budget 5); put the --prompt text in quotes.",
     badAmount: "Write a FLOP amount for {name}, e.g. 3 or 0.9 (got \"{value}\").",
