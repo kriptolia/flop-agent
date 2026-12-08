@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, decodeAddress } from "@polkadot/util-crypto";
 import { u8aToHex, hexToU8a } from "@polkadot/util";
-import { deps, main } from "../kfa.mjs";
+import { deps, main, VERSION } from "../kfa.mjs";
 import { TESTNET_GENESIS, parseFlop } from "../lib.mjs";
 
 await cryptoWaitReady();
@@ -212,6 +212,11 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     },
     beforeOpen: async () => {
       throw new Error("named miner has no active calibration at the finalized head and cannot acknowledge a force-open; nothing was submitted");
+    },
+    feeCap: async () => {
+      throw Object.assign(new Error("direct session open refused: chain fee multiplier 62.3x exceeds ceiling 50x"), {
+        code: "FEE_MULTIPLIER_EXCEEDED", multiplierRaw: 623n * 10n ** 17n, maxMultiplierRaw: 50n * 10n ** 18n,
+      });
     },
   };
   const sdk = {
@@ -854,6 +859,20 @@ test("spend: shows the network fee; high fees stop an unattended run, --ignore-f
   assert.equal(low.calls.filter((x) => x[0] === "session").length, 2, d.out);
 });
 
+test("spend: the SDK's fee ceiling stops the run at once; nothing is paid and no miner is blamed", async () => {
+  const w = world({ sessions: ["feeCap", "success", "success"] });
+  const { code, out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "1", "--sessions", "3"]);
+  assert.equal(code, 0, out);
+  assert.match(out, /Ağ ücreti çarpanı şu an 62\.3x; FLOP'un SDK'sı 50x üstünde yeni oturum açmıyor\. Oturum açılmadı, para gitmedi\./);
+  assert.equal(w.calls.filter((c) => c[0] === "session").length, 1, "no other miner is tried");
+  assert.doesNotMatch(out, /Oturum olmadı|Üst üste/);
+  assert.equal(existsJournal(), false, "nothing was submitted, nothing journaled");
+
+  const en = world({ sessions: ["feeCap"] });
+  const e = await run(en, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "1", "--lang", "en"]);
+  assert.match(e.out, /The network fee multiplier is 62\.3x right now; FLOP's SDK opens no new session above 50x\./);
+});
+
 test("a newer version on GitHub is announced after the command, checked at most every 6 hours, and can be turned off", async () => {
   const w = world();
   let asked = 0;
@@ -868,9 +887,9 @@ test("a newer version on GitHub is announced after the command, checked at most 
   };
   const one = await run(w, ["status", "--keystore", keystore]);
   assert.equal(one.code, 0, one.out);
-  assert.match(one.out, /Yeni sürüm var: 0\.2\.0 \(sende 0\.1\.14\)\. Güncellemek için rehberde 9\. adım/);
+  assert.ok(one.out.includes(`Yeni sürüm var: 0.2.0 (sende ${VERSION}). Güncellemek için rehberde 9. adım`), one.out);
   const two = await run(w, ["status", "--keystore", keystore, "--lang", "en"]);
-  assert.match(two.out, /A new version is out: 0\.2\.0 \(you have 0\.1\.14\)/);
+  assert.ok(two.out.includes(`A new version is out: 0.2.0 (you have ${VERSION})`), two.out);
   assert.equal(asked, 1, "cached for 6 hours");
   w.clock.ms += 7 * 3600e3;
   await run(w, ["status", "--keystore", keystore]);
@@ -895,7 +914,7 @@ test("a network runtime this SDK does not know is explained: update the tool", a
   } } };
   const { code, out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github"]);
   assert.equal(code, 1);
-  assert.match(out, /Hata: FLOP ağı güncellendi ve aracın bu sürümü \(0\.1\.14\) yeni ağla çalışamıyor\. Aracı güncelle \(rehberde 9\. adım\)/);
+  assert.ok(out.includes(`Hata: FLOP ağı güncellendi ve aracın bu sürümü (${VERSION}) yeni ağla çalışamıyor. Aracı güncelle (rehberde 9. adım)`), out);
   assert.match(out, /REHBER\.md#9-güncelleme/);
   assert.equal(w.calls.length, 0);
 });

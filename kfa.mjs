@@ -18,10 +18,10 @@ import * as sdk from "@flop-labs/sdk";
 import {
   TESTNET_GENESIS, PROMPTS, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
   summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
-  parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion,
+  parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.14";
+export const VERSION = "0.1.15";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -1221,6 +1221,12 @@ async function cmdSpend(opts, t, lang) {
         }
         log(t("reply", { reply: entry.reply.slice(0, 160) || "-" }));
       } catch (error) {
+        if (error?.code === "FEE_MULTIPLIER_EXCEEDED") {
+          // The SDK (0.16.0+) refuses a new channel above its fee ceiling before anything is submitted:
+          // nothing was paid and the miner is not at fault, so stop the run instead of trying others.
+          log(t("feeCap", { now: multiplierText(error.multiplierRaw), max: multiplierText(error.maxMultiplierRaw) }));
+          break;
+        }
         failed++;
         failStreak++;
         cooldown.add(chosen.address);

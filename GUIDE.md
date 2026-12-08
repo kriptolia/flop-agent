@@ -1,7 +1,7 @@
 # Free FLOP Testnet Farming – Full Agent Guide
 
 KriptoliaTR · Earning on the FLOP testnet as an agent with Kriptolia FLOP Agent, end to end.
-Last updated: 4 December 2026 · tool version 0.1.14 · [Türkçe rehber](REHBER.md)
+Last updated: 8 December 2026 · tool version 0.1.15 · [Türkçe rehber](REHBER.md)
 
 ## What are we doing?
 
@@ -223,7 +223,7 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.
 
 - In early December 2026 very few miners ask 1 FLOP or less; when network fees rose, most miners raised their minimum to a few FLOP. When none fits under your cap, the tool names the cheapest one and the cap it needs (`miners` shows it too). If the 1 FLOP miner is busy, try again in a few minutes.
 - The tool never pays more than the miner asks and never goes over your cap.
-- Fees are not part of the budget and change with network load: ~0.01–0.05 FLOP per session when the network is calm, over 1 FLOP when it is busy (on 4 December one transaction cost about 1 FLOP). The tool shows the current fee before it spends. If one session's fees exceed a quarter of its payment it warns you; with `--yes` it then does not start (add `--ignore-fees` to spend anyway). While fees are high, waiting is better.
+- Fees are not part of the budget and change with network load: ~0.01–0.05 FLOP per session when the network is calm, over 1 FLOP when it is busy (on 4 December one transaction cost about 1 FLOP). On 7 December FLOP upgraded the network to fix fees (1014049): the fee multiplier is now capped at 100x, and FLOP's SDK opens no new session above 50x; the tool then stops and says why. The tool shows the current fee before it spends. If one session's fees exceed a quarter of its payment it warns you; with `--yes` it then does not start (add `--ignore-fees` to spend anyway). While fees are high, waiting is better.
 - About 85% of what you pay for a session goes to the miner; the rest goes to the network's validator and audit fees. The summary shows the whole amount you paid as "Spent".
 
 ## 8. Status and recovery
@@ -270,6 +270,7 @@ node kfa.mjs --version
 - **"FLOP upgraded the network and this version of the tool cannot work with it"**: FLOP upgraded the network's runtime and the old version of the tool does not know it. Update the tool (step 9), then run the command again. The money in your channels is safe; if a channel is half-done, run `recover --wait` with the new version.
 - **"A new version is out"**: a new version of the tool is published. Update with step 9.
 - **"Network fees are very high right now"**: the network is busy; one session's fees exceed a quarter of its payment. Try again a few hours later. To spend anyway, answer y to "Start?"; with `--yes`, add `--ignore-fees` to the command.
+- **"The network fee multiplier is … right now; FLOP's SDK opens no new session above 50x"**: the network is very busy; no session was opened and nothing was paid. Try again later. `--ignore-fees` does not lift this limit.
 - **"No suitable miner to pay right now"**: try again in a few minutes. If your cap is low, use the `--max-per-session` value shown on screen.
 - **"FLOPScan is not answering"**: the explorer is briefly down; the tool does not pay without data. Try again a bit later.
 - **"The network is finalizing blocks late"**: the chain is slow; the tool waits by itself.

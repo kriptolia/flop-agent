@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion
+  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText
 } from "../lib.mjs";
 
 const A = "5FNcP6DJeVoxipbzDsv77sHPQQnB93JcRK4yWnA4857pnJhU";
@@ -258,4 +258,12 @@ test("newerVersion compares x.y.z numerically", () => {
   assert.equal(newerVersion("0.1.9", "0.1.14"), false);
   assert.equal(newerVersion("1.0.0", "0.9.9"), true);
   assert.equal(newerVersion("next", "0.1.0"), false);
+});
+
+test("multiplierText shows a FixedU128 fee multiplier", () => {
+  assert.equal(multiplierText(10n ** 18n), "1x");
+  assert.equal(multiplierText(623n * 10n ** 17n), "62.3x");
+  assert.equal(multiplierText(50n * 10n ** 18n), "50x");
+  assert.equal(multiplierText(1973n * 10n ** 18n + 4n * 10n ** 16n), "1973x");
+  assert.equal(multiplierText(undefined), "?");
 });

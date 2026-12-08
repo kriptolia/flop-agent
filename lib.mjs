@@ -69,6 +69,12 @@ export function newerVersion(a, b) {
   return false;
 }
 
+/** A chain fee multiplier (FixedU128, 1e18 = 1x) as text, e.g. "62.3x"; "?" when it is missing. */
+export function multiplierText(raw) {
+  if (typeof raw !== "bigint" || raw < 0n) return "?";
+  return `${Number((raw + 5n * 10n ** 16n) / 10n ** 17n) / 10}x`;
+}
+
 /** Option names the tool does not know (usually a typo), each as "--name". */
 export function unknownOptions(opts) {
   return Object.keys(opts).filter((k) => KNOWN_OPTIONS.includes(k) === false).map((k) => `--${k}`);
@@ -399,6 +405,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     feeHigh: "Ağ ücretleri şu an çok yüksek: bir oturumun ücreti ödemesinin dörtte birinden fazla. Ücretler düşünce harcamak daha iyi.",
     feeHighYes: "--yes ile çalışırken ücretler bu kadar yüksekken harcama başlatılmadı. Yine de harcamak için komutun sonuna --ignore-fees ekle.",
     feeRose: "Ağ ücretleri yükseldi (oturum başına ~{session} FLOP); harcama durduruldu. Ücretler düşünce yeniden çalıştır (ya da --ignore-fees ekle).",
+    feeCap: "Ağ ücreti çarpanı şu an {now}; FLOP'un SDK'sı {max} üstünde yeni oturum açmıyor. Oturum açılmadı, para gitmedi. Ücretler düşünce yeniden çalıştır.",
     badOption: "Anlaşılmayan seçenek: {names}. Yazımı kontrol et; seçenek adı iki tireyle başlar (ör. --max-per-session 3). Tüm seçenekler: node kfa.mjs --help",
     badExtra: "Komutta anlaşılmayan kelime var: {words}. Her seçenek adı iki tireyle başlar ve tek değer alır (ör. --budget 5); --prompt metnini tırnak içine yaz.",
     badAmount: "{name} için bir FLOP tutarı yaz, ör. 3 ya da 0.9 (yazılan: \"{value}\").",
@@ -574,6 +581,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     feeHigh: "Network fees are very high right now: one session's fees exceed a quarter of its payment. It is better to spend once fees fall.",
     feeHighYes: "With --yes, no spending was started while fees are this high. To spend anyway, add --ignore-fees to the command.",
     feeRose: "Network fees rose (~{session} FLOP per session); spending stopped. Run again once fees fall (or add --ignore-fees).",
+    feeCap: "The network fee multiplier is {now} right now; FLOP's SDK opens no new session above {max}. No session was opened and nothing was paid. Run again once fees fall.",
     badOption: "Unknown option: {names}. Check the spelling; option names start with two dashes (e.g. --max-per-session 3). All options: node kfa.mjs --help --lang en",
     badExtra: "The command has words the tool does not understand: {words}. Each option name starts with two dashes and takes one value (e.g. --budget 5); put the --prompt text in quotes.",
     badAmount: "Write a FLOP amount for {name}, e.g. 3 or 0.9 (got \"{value}\").",

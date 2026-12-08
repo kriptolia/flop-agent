@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 4 Aralık 2026 · araç sürümü 0.1.14 · [English guide](GUIDE.md)
+Son güncelleme: 8 Aralık 2026 · araç sürümü 0.1.15 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -223,7 +223,7 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.
 
 - Aralık 2026 başında 1 FLOP ve altında isteyen miner çok az; ağ ücretleri yükselince miner'ların çoğu en düşük tutarı birkaç FLOP'a çıkardı. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir). 1 FLOP'luk miner meşgulse birkaç dakika sonra tekrar dene.
 - Araç miner'ın istediğinden fazlasını ödemez ve senin sınırını aşmaz.
-- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). Araç harcamaya başlamadan güncel ücreti yazar. Bir oturumun ücreti ödemesinin dörtte birini geçerse uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
+- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat; FLOP'un SDK'sı 50 katın üstünde yeni oturum açmıyor, araç o zaman durur ve nedenini yazar. Araç harcamaya başlamadan güncel ücreti yazar. Bir oturumun ücreti ödemesinin dörtte birini geçerse uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
 - Bir oturuma ödediğin tutarın ~%85'i miner'a, kalanı ağın validator ve denetim ücretlerine gider. Araç özette ödediğin tutarın tamamını "Harcanan" diye gösterir.
 
 ## 8. Durum ve kurtarma
@@ -270,6 +270,7 @@ node kfa.mjs --version
 - **"FLOP ağı güncellendi ve aracın bu sürümü yeni ağla çalışamıyor"**: FLOP ağın çalışma sürümünü yükseltti; aracın eski sürümü yeni ağı tanımıyor. Aracı güncelle (9. adım), sonra komutu yeniden çalıştır. Kanallardaki paran güvende; yarım kalan kanal varsa güncel sürümle `recover --wait` çalıştır.
 - **"Yeni sürüm var"**: aracın yeni sürümü yayında. 9. adımla güncelle.
 - **"Ağ ücretleri şu an çok yüksek"**: ağ yoğun; bir oturumun işlem ücreti ödemesinin dörtte birini geçiyor. Birkaç saat sonra tekrar dene. Yine de harcamak istersen "Başlansın mı?" sorusuna e yaz; `--yes` ile çalışıyorsan komutun sonuna `--ignore-fees` ekle.
+- **"Ağ ücreti çarpanı şu an …; FLOP'un SDK'sı 50x üstünde yeni oturum açmıyor"**: ağ çok yoğun; oturum açılmadı, hiçbir şey ödenmedi. Bir süre sonra tekrar dene. Bu sınırı `--ignore-fees` de aşmaz.
 - **"Şu an ödeme yapılabilecek uygun miner yok"**: birkaç dakika sonra tekrar dene. Sınırın düşükse ekranda yazan `--max-per-session` değerini kullan.
 - **"FLOPScan şu an yanıt vermiyor"**: explorer geçici olarak kapalı; araç veri olmadan ödeme yapmaz. Biraz sonra tekrar dene.
 - **"Ağ blokları geç kesinleştiriyor"**: zincir yavaş; araç kendisi bekler.
