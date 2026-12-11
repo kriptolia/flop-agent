@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 8 Aralık 2026 · araç sürümü 0.1.15 · [English guide](GUIDE.md)
+Son güncelleme: 11 Aralık 2026 · araç sürümü 0.1.16 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -115,7 +115,7 @@ node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
 
 - DID parolanı sorar; yazarken ekranda hiçbir şey görünmez (normal), yazıp Enter'a bas.
 - İlk talepte 1 FLOP gelir. Sonraki talep en erken 24 saat sonra yapılabilir ve 10 FLOP verir; şartı, arada bağımsız bir miner'la ücretli bir oturum tamamlamış olman (ödeme kesinleşmiş olmalı). Cüzdan başına 24 saatte en çok 10 FLOP, aynı internet bağlantısından 24 saatte en çok 3 talep.
-- Faucet meşgulse araç kendisi birkaç kez dener, her seferinde yeni bir talep numarasıyla. Hiçbir şey iki kez ödenmez.
+- Faucet talebi sıraya alırsa ("Talep faucet'in sırasında") araç hibe gelene kadar bekler. Faucet'in kapasitesi doluysa aynı talebi birkaç kez yeniden gönderir. Hiçbir şey iki kez ödenmez.
 - Terminal kullanmak istemezsen aynı talebi DID Studio'nun 3. adımından da yapabilirsin. İki yoldan birini kullan.
 
 Faucet uzun süre "meşgul" diyorsa sabırlı modu kullan. Araç 3 saate kadar dakikada bir dener ve hibe gelince kendisi durur; erken durdurmak için Ctrl+C. Terminal penceresini kapatma. Mac'te araç bilgisayarı uyanık tutar (kapağı kapatma); Windows'ta bilgisayar fişe takılı kalsın ve uykuya geçmesin:
@@ -275,14 +275,16 @@ node kfa.mjs --version
 - **"FLOPScan şu an yanıt vermiyor"**: explorer geçici olarak kapalı; araç veri olmadan ödeme yapmaz. Biraz sonra tekrar dene.
 - **"Ağ blokları geç kesinleştiriyor"**: zincir yavaş; araç kendisi bekler.
 - **"İade için bekleniyor"**: miner yanıt vermedi; araç süre dolunca parayı geri alır. Pencereyi kapatma.
-- **"Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı"**: araç kanalı izler; miner öderse oturum sayılır, ödemezse para iade edilir.
+- **"Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı"**: araç kanalı izler; miner öderse oturum sayılır, ödemezse para iade edilir. Kanal kapanıp ödeme FLOPScan'de henüz görünmüyorsa araç bunu yazar; ödeme sonradan görünürse bir sonraki `status`, `claim` ya da `spend` oturumu tamam sayar.
 - **"Faucet vermedi"**: 24 saat dolmamış ya da önceki hibeden sonra henüz ücretli bir oturum tamamlanmamış olabilir. Bir oturum tamamla ve önceki hibeden 24 saat geçmesini bekle.
 - **"Bu cüzdan 24 saatlik sınırına ulaştı"**: önceki hibeden bu yana 24 saat geçmedi (ilk hibe de sayılır). Araç bir sonraki talep saatini senin saatinle yazar; o saatten sonra `claim`'i yeniden çalıştır.
 - **"Faucet 10 FLOP vermedi: … kesinleşmiş ödeme görünmüyor"**: önceki hibeden sonra kesinleşmiş bir ücretli oturum yok. Önce `spend` ile bir oturum tamamla (yarım kalan varsa `recover --wait`), sonra `claim`.
 - **"… oturumun ödemesi henüz kesinleşmedi"**: miner kapanışı imzalamadığı için ödeme itiraz süresinde bekliyor. Süre dolunca bir sonraki `claim` ya da `spend` bunu kendisi kesinleştirir; beklemek istersen `recover --wait`.
 - **"Faucet'in herkes için ortak günlük sınırı doldu"**: faucet'in toplam günlük bütçesi bitti; senin cüzdanınla ilgisi yok. Yazılan saatten sonra `claim`'i yeniden çalıştır; araç aynı talebi gönderir.
 - **"Faucet'in önündeki Cloudflare bu bağlantıyı engelledi"** (HTTP 403): istekler faucet'e ulaşmadan engelleniyor. Tekrar tekrar denemek işe yaramaz; birkaç saat sonra bir kez dene, sürerse FLOP'un düzeltmesi gerekir.
-- **"Faucet meşgul" / "Faucet sonucu belirsiz"**: FLOP faucet'i 30 Kasım'dan beri birçok cüzdana bu cevabı veriyor; bu FLOP tarafındaki bilinen bir sorun ([#2203](https://github.com/flop-labs/network/issues/2203)). "Meşgul" cevabında hiçbir şey ödenmemiştir (faucet'in kuyruğu dolu); araç birkaç kez yeni bir talep numarasıyla dener. Daha uzun denemesi için komutun sonuna `--retry-minutes 180` ekle (3. adım): 3 saate kadar dakikada bir dener. Olmazsa birkaç saat sonra tekrar dene. "Belirsiz" cevabında talebin kayıtlı kalır ve bir sonraki `claim`'de aynen gönderilir. İki durumda da çift hibe olmaz. Önceki hibenin tamamını harcaman gerekmiyor; bir ücretli oturum yeterli.
+- **"Faucet'in kapasitesi dolu" / "Faucet meşgul"**: faucet yoğun saatlerde bu cevabı sık veriyor; hiçbir şey ödenmemiştir. Kapasite doluysa araç aynı talebi yeniden gönderir, faucet'in kuyruğu doluysa yeni bir talep numarasıyla dener (FLOP'un tarifi). Daha uzun denemesi için komutun sonuna `--retry-minutes 180` ekle (3. adım): 3 saate kadar dakikada bir dener. Olmazsa birkaç saat sonra tekrar dene. Önceki hibenin tamamını harcaman gerekmiyor; bir ücretli oturum yeterli.
+- **"Talep faucet'in sırasında"**: faucet talebini aldı ve sıraya koydu; hibe sırası gelince cüzdana gönderilir. Araç birkaç dakika bekler; o arada gelmezse birkaç dakika sonra `claim`'i yeniden çalıştır: araç aynı talebi sorar ve sonucu gösterir. Çift hibe olmaz.
+- **"Faucet sonucu belirsiz"**: talebin kayıtlı kalır ve bir sonraki `claim`'de aynen gönderilir; çift hibe olmaz.
 - **"Faucet bu internet bağlantısını kısa süreliğine sınırladı (HTTP 429)"**: kısa sürede çok istek gitti. 15–30 dakika bekle, sonra `claim`'i bir kez çalıştır. Arka arkaya denemek süreyi uzatır. Sabırlı modda (`--retry-minutes`) araç kısa sınırlamalarda kendisi bekleyip devam eder.
 - **"Faucet'e ulaşılamadı"**: internet bağlantın bir an koptu ya da faucet cevap vermedi; talep gitmedi, hiçbir şey ödenmedi. Sabırlı modda araç kendisi bekleyip devam eder; normal `claim`'de birkaç dakika sonra yeniden çalıştır.
 - **"FLOP ağına bağlanılamadı"**: FLOP'un herkese açık bağlantı noktası şu an çok yavaş ya da yanıt vermiyor. Birkaç dakika sonra tekrar dene.

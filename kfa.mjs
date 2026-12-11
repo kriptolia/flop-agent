@@ -21,7 +21,7 @@ import {
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.15";
+export const VERSION = "0.1.16";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -38,6 +38,14 @@ const FAUCET_ATTEMPTS = 4;
 // with /chain read once per run it is about one request a minute, far below the edge rate limit (15 s drew a 429).
 const CLAIM_SPACING_SECONDS = 60;
 const MAX_RETRY_MINUTES = 180;
+// The SDK (0.17.1) sends async claims when the faucet offers them and follows the receipt for at most this long per
+// call; a claim still queued after that is asked again with the same signed request (same answer, never paid twice).
+const CLAIM_TIMEOUT_MS = 120000;
+// FLOPScan can show a settled channel a little after it leaves the chain; a payment the SDK could not confirm is
+// looked up for this long before the run moves on (later runs look again).
+const OUTCOME_WAIT_MS = 120e3;
+// The SDK waits at most 60 s for a miner's reply; longer replies than this often run out of time on slow miners.
+const LONG_REPLY_TOKENS = 1500;
 const RATE_LIMIT_PAUSE_SECONDS = 300; // --retry-minutes: after a 429, wait at least this long, then send the same request
 const MAX_RATE_LIMIT_PAUSE_SECONDS = 900; // a longer 429 ends the run (the request is kept for later)
 const CHAIN_CACHE_MS = 30 * 60e3;
@@ -597,23 +605,55 @@ async function submitRecovery(client, channelId, action) {
   throw new Error(`no recovery call for ${action}`);
 }
 
-/** How FLOPScan saw a closed channel end: paid to the miner or refunded; null when it cannot tell. */
-async function channelOutcome(entry) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const record = await getJson(`${FLOPSCAN}/api/miners/${entry.miner}`);
-      const s = (record?.work?.recentSessions ?? []).find((x) => String(x.channelId).toLowerCase() === entry.channelId.toLowerCase());
-      if (s === undefined) return null;
-      return { paid: s.paymentStatus === "PAID", minerPaid: s.minerPaid ?? null, status: s.paymentStatus };
-    } catch {
-      if (attempt < 3) await deps.sleep(2000 * attempt);
-    }
+/** FLOPScan's record of one channel: the channel's own page, else the miner's recent sessions; null when not there. */
+async function channelRecord(entry) {
+  const closed = (x) => (["PAID", "REFUNDED"].includes(x?.paymentStatus) ? x : null); // LOCKED: not final yet
+  try {
+    const own = closed(await getJson(`${FLOPSCAN}/api/compute-channels/${entry.channelId}`));
+    if (own !== null) return own;
+  } catch {
+    // Not indexed yet, or the explorer is busy: the miner's page may still have it.
   }
-  return null;
+  try {
+    const record = await getJson(`${FLOPSCAN}/api/miners/${entry.miner}`);
+    return closed((record?.work?.recentSessions ?? []).find((x) => String(x.channelId).toLowerCase() === entry.channelId.toLowerCase()));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How FLOPScan saw a closed channel end: paid to the miner or refunded; null when it cannot tell. The explorer can
+ * show a settlement a little after the channel leaves the chain, so it is asked again for up to `waitMs`.
+ */
+async function channelOutcome(entry, waitMs = 0) {
+  const stopAt = deps.now() + waitMs;
+  for (;;) {
+    const s = await channelRecord(entry);
+    if (s !== null) return { paid: s.paymentStatus === "PAID", minerPaid: s.minerPaid ?? null, status: s.paymentStatus };
+    if (deps.now() >= stopAt) return null;
+    await deps.sleep(Math.min(20000, stopAt - deps.now()));
+  }
+}
+
+/** Closed channels (up to a week old) whose payment was unclear are looked up again; a settled one counts as done. */
+async function recheckUnclear(journal, t) {
+  const recent = (c) => deps.now() - Date.parse(c.createdAt ?? "") < 7 * 24 * 3600e3;
+  for (const entry of journal.data.channels.filter((c) => c.status === "closed" && c.outcomeUnknown === true && c.channelId && recent(c))) {
+    const outcome = await channelOutcome(entry);
+    if (outcome === null) continue;
+    delete entry.outcomeUnknown;
+    if (outcome.paid) {
+      entry.status = "settled";
+      if (outcome.minerPaid) entry.minerPaid = String(outcome.minerPaid);
+      log(t("paymentLandedLater", { channel: `${entry.channelId.slice(0, 10)}…`, paid: outcome.minerPaid ? formatFlop(outcome.minerPaid, 4) : "?" }));
+    }
+    journal.upsert(entry);
+  }
 }
 
 /** One recovery step for a journaled channel: inspect, and with `send` submit the call that applies. */
-export async function recoverOnce(client, journal, entry, send, t) {
+export async function recoverOnce(client, journal, entry, send, t, outcomeWaitMs = 0) {
   const info = await inspectChannel(client.api, entry.channelId);
   if (info.state !== null && entry.seenOnChain !== true) {
     entry.seenOnChain = true;
@@ -624,7 +664,7 @@ export async function recoverOnce(client, journal, entry, send, t) {
   if (plan.action === "done") {
     entry.status = entry.status === "settling" ? "settled" : "closed";
     if (entry.paymentPending === true && entry.status === "closed") {
-      const outcome = await channelOutcome(entry);
+      const outcome = await channelOutcome(entry, outcomeWaitMs);
       if (outcome?.paid) {
         entry.status = "settled";
         if (outcome.minerPaid) entry.minerPaid = String(outcome.minerPaid);
@@ -662,7 +702,7 @@ export async function waitAndRefund(client, journal, entry, t, maxWaitMs = 45 * 
   for (;;) {
     let step = null;
     try {
-      step = await recoverOnce(client, journal, entry, true, t);
+      step = await recoverOnce(client, journal, entry, true, t, OUTCOME_WAIT_MS);
       errors = 0;
     } catch (error) {
       errors++;
@@ -674,7 +714,7 @@ export async function waitAndRefund(client, journal, entry, t, maxWaitMs = 45 * 
     }
     if (step !== null) {
       if (step.plan.action === "done") {
-        if (entry.status !== "settled") log(t("channelClosed"));
+        if (entry.status !== "settled") log(t(entry.outcomeUnknown === true ? "paymentUnclear" : "channelClosed"));
         return entry.status;
       }
       if (PENDING.includes(entry.status) === false) return entry.status;
@@ -783,7 +823,8 @@ const isFaucetBusy = (r) => r.reason === "faucet_busy" || /faucet busy/i.test(St
 function busyDetail(t, r) {
   const text = String(r.error ?? r.reason ?? "").replace(/^Faucet request failed: HTTP \d+ - /i, "");
   if (/queue is full/i.test(text)) return t("queueFull");
-  return /<html|<!doctype/i.test(text) ? `HTTP ${r.status ?? "?"}` : text.slice(0, 90);
+  if (r.queue === "busy" || /capacity full|not forwarded/i.test(text)) return t("capacityFull");
+  return /<html|<!doctype|HTML error page/i.test(text) ? `HTTP ${r.status ?? "?"}` : text.slice(0, 90);
 }
 const isNonceReused = (r) => r.status === 409 || r.reason === "nonce_reused" || /nonce already used/i.test(String(r.error ?? ""));
 /** Refusals the faucet means, whatever their HTTP status (they can come as a 429): retrying does not help. */
@@ -800,6 +841,32 @@ function whenText(iso, retryAfterSeconds, t) {
 /** No answer came back: the connection failed before the claim was sent. Our own checks do not count. */
 const isNoAnswer = (r) => r.success !== true && r.outcome === "refused" && r.status === undefined
   && /nonce must be|signature must be|expected a Testnet faucet/i.test(String(r.error ?? "")) === false;
+/** The faucet took the claim (an async receipt) and has not sent the grant yet, or its status could not be read. */
+const isQueued = (r) => r.success !== true && r.outcome === "unknown"
+  && (r.reason === "grant_pending" || r.status === 202 || /grant still pending/i.test(String(r.error ?? "")));
+/** Capacity full in front of the faucet (queue "busy"): the claim was not forwarded; the same signed request goes again. */
+const isCapacityFull = (r) => isFaucetBusy(r) && r.queue === "busy";
+/** Final and unpaid: the faucet could not send (or prepare) the grant; the next try signs a higher nonce. */
+const isTransferFailed = (r) => r.reason === "transfer_failed" || r.reason === "transfer_preparation_failed";
+
+/**
+ * What a claim answer means for the next try (flop.network/llms.txt, "Get Testnet FLOP"): "queued", "full",
+ * "noAnswer" and "unclear" repeat the same signed request; "busy" and "failed" sign a higher nonce; the rest stop.
+ */
+function claimKind(r) {
+  if (r.success === true) return "ok";
+  // A receipt outranks how its status read went (a 403 or 429 there says nothing about the reserved grant).
+  if (isQueued(r)) return "queued";
+  if (capReason(r) !== null) return "cap";
+  if (isBlocked(r)) return "blocked";
+  if (isRateLimited(r)) return "limited";
+  if (isTransferFailed(r)) return "failed";
+  if (isCapacityFull(r)) return "full";
+  if (isFaucetBusy(r)) return "busy";
+  if (isNoAnswer(r)) return "noAnswer";
+  if (r.outcome === "unknown") return "unclear";
+  return "refused";
+}
 
 /** macOS: keep the computer awake while a long claim runs; caffeinate exits together with this process. */
 function keepMacAwake() {
@@ -815,107 +882,128 @@ function keepMacAwake() {
 }
 
 async function claimGrant(pair, journal, t, retryMinutes = 0) {
-  // A saved nonce belongs to a claim whose outcome was unknown: it is repeated as it is (never paid twice).
+  // A saved nonce belongs to a claim with no final answer yet (unknown, or queued at the faucet): it is repeated as it
+  // is, with its saved signature, and the faucet answers it again without paying twice.
   let nonce = journal.data.faucet?.nonce ?? nextClaimNonce(deps.now());
   let raised = false;
+  let queued = false; // the faucet took this nonce: it stays until a final answer
   let attempt = 1;
   let r;
+  let kind;
   const patient = retryMinutes > 0;
   const deadline = deps.now() + retryMinutes * 60e3;
   let noted = -Infinity;
   log(patient ? t("claimingPatient", { min: retryMinutes }) : t("claiming"));
   if (patient && deps.keepAwake() === true) log(t("keepAwake"));
+  // One signature per nonce, kept with it in the journal: a repeat sends the same signed bytes.
+  const sign = (message) => {
+    const saved = journal.data.faucet;
+    if (typeof saved?.signature === "string") return saved.signature;
+    const signature = u8aToHex(pair.sign(message));
+    journal.data.faucet = { ...saved, signature };
+    journal.save();
+    return signature;
+  };
   // The SDK reads the faucet's /chain before every claim; within one run a single read is enough.
   const realFetch = globalThis.fetch;
   globalThis.fetch = chainCachingFetch(realFetch, CHAIN_CACHE_MS, deps.now);
   try {
     for (;;) {
-      journal.data.faucet = { nonce, at: isoNow() };
+      const kept = journal.data.faucet;
+      journal.data.faucet = { nonce, at: isoNow(), ...(kept?.nonce === nonce && typeof kept.signature === "string" ? { signature: kept.signature } : {}) };
       journal.save();
-      r = await deps.sdk.claimTestnetAgentFunds(pair.address, { nonce, sign: (message) => pair.sign(message), timeout: 90000 });
-      if (r.success === true) break;
-      if (isNonceReused(r) && raised === false) {
+      r = await deps.sdk.claimTestnetAgentFunds(pair.address, { nonce, sign, timeout: CLAIM_TIMEOUT_MS, retryBusy: true });
+      kind = claimKind(r);
+      if (kind === "ok") break;
+      if (kind === "queued") queued = true;
+      if (kind === "failed") queued = false; // the queued claim's final answer: unpaid
+      if (isNonceReused(r) && raised === false && queued === false) {
         // The faucet wants a nonce above the address's previous one (DID Studio signs nanosecond nonces).
         raised = true;
         nonce = nextClaimNonce(deps.now(), nonceFloorFrom(r.error) ?? BigInt(nonce));
         log(t("nonceRaised"));
         continue;
       }
-      // This wallet's 24-hour cap, the shared daily cap, no settled spend since the last grant, or a block at the
-      // edge (403): none of them passes by retrying, so stop now in either mode.
-      if (capReason(r) !== null || isBlocked(r)) break;
-      // faucet_busy: nothing was paid, and the refused grant may have used up its nonce, so the next try
-      // signs a higher one (flop.network/llms.txt, CLI 0.10.5). Anything else repeats the same request.
-      const limited = isRateLimited(r);
-      const busy = limited === false && isFaucetBusy(r);
-      const noAnswer = limited === false && busy === false && isNoAnswer(r);
-      const unclear = limited === false && busy === false && r.outcome === "unknown";
+      // This wallet's 24-hour cap, the shared daily cap, no settled spend since the last grant, a block at the edge
+      // (403) or a plain refusal: none of them passes by retrying, so stop now in either mode.
+      if (["cap", "blocked", "refused"].includes(kind)) break;
       let wait;
       if (patient) {
-        // Ask about once a minute until the deadline. A lost connection, an unclear answer or a short
-        // rate limit does not end the run; a refusal the faucet means does.
-        if ((busy || limited || noAnswer || unclear) === false) break;
-        if (limited) {
+        // Ask about once a minute until the deadline. A lost connection, an unclear answer or a short rate limit does
+        // not end the run; a refusal the faucet means does.
+        if (kind === "limited") {
           wait = Math.max(RATE_LIMIT_PAUSE_SECONDS, Number(r.retryAfterSeconds ?? 0));
           if (wait > MAX_RATE_LIMIT_PAUSE_SECONDS || deps.now() + wait * 1000 > deadline) break;
           log(t("rateLimitedPause", { min: Math.ceil(wait / 60) }));
         } else {
           wait = Math.min(300, Math.max(CLAIM_SPACING_SECONDS, Number(r.retryAfterSeconds ?? 0)));
           if (deps.now() + wait * 1000 > deadline) break;
-          if (noAnswer) log(t("faucetUnreachableRetry", { detail: faucetDetail(r), sec: wait }));
-          else if (unclear) log(t("faucetUnknownRetry", { detail: faucetDetail(r), sec: wait }));
+          const left = Math.max(1, Math.round((deadline - deps.now()) / 60e3));
+          if (kind === "noAnswer") log(t("faucetUnreachableRetry", { detail: faucetDetail(r), sec: wait }));
+          else if (kind === "unclear") log(t("faucetUnknownRetry", { detail: faucetDetail(r), sec: wait }));
+          else if (kind === "queued") log(t("claimQueuedPatient", { n: attempt, left }));
           else if (deps.now() - noted >= 60e3) {
-            log(t("claimPatientProgress", { n: attempt, left: Math.max(1, Math.round((deadline - deps.now()) / 60e3)), detail: busyDetail(t, r) }));
+            log(t("claimPatientProgress", { n: attempt, left, detail: busyDetail(t, r) }));
             noted = deps.now();
           }
         }
       } else {
-        const again = busy || (unclear && (r.status ?? 0) >= 500);
+        const again = ["queued", "full", "busy", "failed"].includes(kind) || (kind === "unclear" && (r.status ?? 0) >= 500);
         if (again === false || attempt >= FAUCET_ATTEMPTS) break;
         wait = Math.min(120, Math.max(CLAIM_SPACING_SECONDS, Number(r.retryAfterSeconds ?? 0)));
-        log(t(busy ? "faucetBusy" : "faucetRetry", { sec: wait, attempt, max: FAUCET_ATTEMPTS }));
+        // A busy answer while the faucet holds this nonce goes again as it is ("faucetRetry" says so).
+        const line = (queued && kind === "busy") ? "faucetRetry"
+          : { queued: "claimQueuedRetry", full: "faucetFullRetry", busy: "faucetBusy", failed: "transferFailedRetry" }[kind] ?? "faucetRetry";
+        log(t(line, { sec: wait, attempt, max: FAUCET_ATTEMPTS }));
       }
       await deps.sleep(wait * 1000);
-      if (busy) nonce = nextClaimNonce(deps.now(), BigInt(nonce));
+      // A new nonce only after a final, unpaid answer, and never while the faucet holds this one.
+      if (kind === "failed" || (kind === "busy" && queued === false)) nonce = nextClaimNonce(deps.now(), BigInt(nonce));
       attempt++;
     }
   } finally {
     globalThis.fetch = realFetch;
   }
-  if (r.success === true) {
-    journal.data.faucet = null;
+  const forget = () => {
+    journal.data.faucet = null; // a final answer: the next claim signs a new nonce
     journal.save();
+  };
+  if (kind === "ok") {
+    forget();
     log(t("claimOk", { amount: r.amount ?? "?", tx: r.txHash ?? "?" }));
     return true;
+  }
+  if (queued) {
+    // The faucet holds the claim: the grant arrives when its turn comes, and the same request shows the result.
+    log(t("claimQueued"));
+    return false;
   }
   const cap = capReason(r);
   if (cap !== null) {
     // daily_cap: wait, then repeat the same nonce (flop.network/llms.txt). The others start afresh next time.
-    if (cap !== "daily_cap") {
-      journal.data.faucet = null;
-      journal.save();
-    }
+    if (cap !== "daily_cap") forget();
     if (cap === "agent_spend_missing") log(t("needFinalSpend"));
     else if (cap === "daily_cap") log(t("faucetDailyCap", { at: whenText(r.nextFreeAt, r.retryAfterSeconds, t) }));
     else log(t("walletCap", { at: whenText(r.nextEligibleAt, r.retryAfterSeconds, t) }));
     return false;
   }
-  if (isBlocked(r)) {
-    if (r.reason !== undefined) {
-      journal.data.faucet = null;
-      journal.save();
-    }
+  if (kind === "blocked") {
+    if (r.reason !== undefined) forget();
     log(t("faucetBlocked", { detail: faucetDetail(r) }));
     return false;
   }
-  if (isRateLimited(r)) {
+  if (kind === "limited") {
     const after = Number(r.retryAfterSeconds ?? 0);
     log(after >= 60 ? t("faucetLimitedFor", { min: Math.ceil(after / 60) }) : t("faucetLimited"));
     return false; // the request never reached the faucet: keep its nonce
   }
-  if (isFaucetBusy(r) || r.reason === "signing_held") {
-    journal.data.faucet = null; // refused and nothing paid: the next claim signs a new nonce
-    journal.save();
+  if (kind === "failed") {
+    forget();
+    log(t("transferFailed"));
+    return false;
+  }
+  if (kind === "full" || kind === "busy" || r.reason === "signing_held") {
+    forget(); // refused and nothing paid
     if (r.reason === "signing_held") log(t("signingHeld"));
     else log(t(patient ? "faucetBusyFinalPatient" : "faucetBusyFinal", { n: attempt, detail: busyDetail(t, r) }));
     return false;
@@ -924,9 +1012,8 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
     log(t("claimUnknown", { nonce, detail: faucetDetail(r) }));
     return false;
   }
-  journal.data.faucet = null;
-  journal.save();
-  log(isNoAnswer(r) ? t("claimUnreachable", { detail: faucetDetail(r) }) : t("claimFail", { error: faucetDetail(r) }));
+  forget();
+  log(kind === "noAnswer" ? t("claimUnreachable", { detail: faucetDetail(r) }) : t("claimFail", { error: faucetDetail(r) }));
   return false;
 }
 
@@ -1005,6 +1092,7 @@ async function withWallet(opts, t, fn) {
 async function cmdStatus(opts, t) {
   await withWallet(opts, t, async (client, pair, journal) => {
     log(t("balance", { free: formatFlop(await freeBalance(client.api, pair.address)) }));
+    await recheckUnclear(journal, t);
     const s = journalSummary(journal);
     log(t("journal", { settled: s.settled, spent: formatFlop(s.spent), open: s.open }));
     if (s.settling > 0) log(t("spendNotFinal", { n: s.settling }));
@@ -1032,6 +1120,7 @@ async function cmdClaim(opts, t) {
         // Left for `recover`.
       }
     }
+    await recheckUnclear(journal, t);
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
     const before = await freeBalance(client.api, pair.address);
@@ -1097,6 +1186,7 @@ async function cmdSpend(opts, t, lang) {
         // Left for `recover`.
       }
     }
+    await recheckUnclear(journal, t);
     // Network fees go up and down with load (from ~0.01 to over 1 FLOP a session). They are shown before anything is
     // paid; while one session's fees (about two transactions) would exceed a quarter of its payment, an unattended run
     // (--yes) does not start and no run goes on, unless the user accepted them (--ignore-fees or "e" at the prompt).
@@ -1114,6 +1204,7 @@ async function cmdSpend(opts, t, lang) {
     };
     const startBalance = await freeBalance(client.api, pair.address);
     log(t("balance", { free: formatFlop(startBalance) }));
+    if (s.maxTokens > LONG_REPLY_TOKENS) log(t("longReply", { n: s.maxTokens }));
     const fees = await feesNow();
     if (fees !== null) log(t("feeNow", { tx: formatFlop(fees.fee, 4), session: formatFlop(fees.session, 4) }));
     if (fees?.high && ignoreFees === false) {

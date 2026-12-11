@@ -1,7 +1,7 @@
 # Free FLOP Testnet Farming – Full Agent Guide
 
 KriptoliaTR · Earning on the FLOP testnet as an agent with Kriptolia FLOP Agent, end to end.
-Last updated: 8 December 2026 · tool version 0.1.15 · [Türkçe rehber](REHBER.md)
+Last updated: 11 December 2026 · tool version 0.1.16 · [Türkçe rehber](REHBER.md)
 
 ## What are we doing?
 
@@ -115,7 +115,7 @@ node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json --lang en
 
 - It asks for your DID password; nothing shows while you type (that is normal), type it and press Enter.
 - Your first claim gives 1 FLOP. The next claim can be made 24 hours later at the earliest and gives 10 FLOP, provided you have completed a paid session with an independent miner in between (the payment must be settled). At most 10 FLOP per wallet in 24 hours, and at most 3 claims per internet connection in 24 hours.
-- If the faucet is busy, the tool tries again a few times by itself, each time with a new claim number. Nothing is ever paid twice.
+- If the faucet queues the claim ("The claim is in the faucet's queue"), the tool waits until the grant arrives. If the faucet is at capacity, it sends the same request again a few times. Nothing is ever paid twice.
 - If you would rather not use a terminal, you can make the same claim in step 3 of DID Studio. Use one of the two routes.
 
 If the faucet stays busy, use the patient mode. The tool keeps trying about once a minute for up to 3 hours and stops by itself once the grant arrives; Ctrl+C stops it early. Keep the terminal window open. On a Mac the tool keeps the computer awake (keep the lid open); on Windows keep the computer plugged in and awake:
@@ -275,14 +275,16 @@ node kfa.mjs --version
 - **"FLOPScan is not answering"**: the explorer is briefly down; the tool does not pay without data. Try again a bit later.
 - **"The network is finalizing blocks late"**: the chain is slow; the tool waits by itself.
 - **"Waiting to refund"**: the miner did not answer; the tool takes the money back when the channel expires. Keep the window open.
-- **"The miner replied, but its payment on chain could not be confirmed"**: the tool watches the channel; if the miner settles, the session counts, otherwise the money is refunded.
+- **"The miner replied, but its payment on chain could not be confirmed"**: the tool watches the channel; if the miner settles, the session counts, otherwise the money is refunded. If the channel closes and FLOPScan does not show the payment yet, the tool says so; a payment that shows up later is counted at the next `status`, `claim` or `spend`.
 - **"Faucet refused"**: 24 hours may not have passed, or no paid session has been completed since your previous grant. Complete a session and wait until 24 hours have passed since your previous grant.
 - **"This wallet has reached its 24-hour limit"**: 24 hours have not passed since your previous grant (the first grant counts too). The tool shows the next claim time on your own clock; run `claim` again after it.
 - **"No 10 FLOP: the faucet sees no settled payment…"**: no paid session has settled since your previous grant. Finish a session with `spend` first (`recover --wait` for a half-done one), then `claim`.
 - **"… session payment(s) are not final yet"**: the miner did not co-sign the close, so the payment waits in its challenge window. When the window ends, the next `claim` or `spend` finalizes it by itself; to wait now, run `recover --wait`.
 - **"The faucet's shared daily limit is used up"**: the faucet's total daily budget is spent; it has nothing to do with your wallet. Run `claim` again after the time shown; the tool sends the same request.
 - **"Cloudflare in front of the faucet blocked this connection"** (HTTP 403): requests are blocked before they reach the faucet. Retrying again and again does not help; try once a few hours later, and if it persists, FLOP has to fix it.
-- **"The faucet is busy" / "Faucet outcome unknown"**: since 30 November the FLOP faucet gives this answer to many wallets; it is a known issue on FLOP's side ([#2203](https://github.com/flop-labs/network/issues/2203)). A busy answer pays nothing (the faucet's queue is full); the tool tries again a few times with a new claim number. To keep trying longer, add `--retry-minutes 180` to the command (step 3): it tries about once a minute for up to 3 hours. If that fails too, try again a few hours later. With an unknown outcome your claim stays recorded and the next `claim` sends it as it is. Neither ever pays twice. You do not need to spend your whole previous grant; one paid session is enough.
+- **"The faucet is at capacity" / "The faucet is busy"**: the faucet often answers this at busy hours; nothing was paid. At capacity the tool sends the same request again; when the faucet's queue is full it tries with a new claim number (FLOP's procedure). To keep trying longer, add `--retry-minutes 180` to the command (step 3): it tries about once a minute for up to 3 hours. If that fails too, try again a few hours later. You do not need to spend your whole previous grant; one paid session is enough.
+- **"The claim is in the faucet's queue"**: the faucet took your claim and queued it; the grant is sent to your wallet when its turn comes. The tool waits a few minutes; if it has not arrived by then, run `claim` again a few minutes later: the tool asks with the same request and shows the result. Never paid twice.
+- **"Faucet outcome unknown"**: your claim stays recorded and the next `claim` sends it as it is; never paid twice.
 - **"The faucet briefly rate-limited this connection (HTTP 429)"**: too many requests in a short time. Wait 15–30 minutes, then run `claim` once. Retrying in a row makes it longer. In the patient mode (`--retry-minutes`) the tool waits out short limits by itself.
 - **"Could not reach the faucet"**: your internet connection dropped for a moment or the faucet did not answer; the claim was not sent and nothing was paid. In the patient mode the tool waits and goes on by itself; after a plain `claim`, run it again in a few minutes.
 - **"Could not connect to the FLOP network"**: FLOP's public connection point is very slow or not answering right now. Try again in a few minutes.

@@ -60,15 +60,25 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     [DEAD.endpoint, () => ({ account: DEAD.address })],
   ]);
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const visible = (x) => (x.visibleAt ?? 0) <= clock.ms; // FLOPScan can show a settlement a little later
   const fetch = async (url, init = {}) => {
     const u = String(url);
+    if (u.startsWith("https://testnet.flopscan.io/api/compute-channels/")) {
+      if (net.flopscanDown) return json({ error: "Era-T reader unavailable" }, 503);
+      const id = u.split("/").pop();
+      for (const list of net.extra.values()) {
+        const hit = list.find((x) => x.channelId === id && visible(x));
+        if (hit) return json(hit);
+      }
+      return json({ error: "Era-T reader unavailable" }, 503);
+    }
     if (u.startsWith("https://testnet.flopscan.io/api/miners/")) {
       if (net.flopscanDown) return json({ error: "Era-T reader unavailable" }, 503);
       const address = u.split("/").pop();
       const make = flopscan.get(address);
       if (make === undefined) return json({ error: "not found" }, 404);
       const rec = make();
-      rec.work.recentSessions.push(...(net.extra.get(address) ?? []));
+      rec.work.recentSessions.push(...(net.extra.get(address) ?? []).filter(visible));
       return json(rec);
     }
     if (u === "https://gateway.testnet.flop.network/v1/models") {
@@ -203,6 +213,22 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
         diagnostics: { version: 1, failure: { stage: "settlement", code: "RECONCILIATION_UNKNOWN" }, recovery: { stage: "cooperative_settlement", code: "RECONCILIATION_UNKNOWN", outcome: "unknown" } },
       });
     },
+    reconLate: async (o) => {
+      const channelId = await open(o);
+      chain.settleAt = { ms: clock.ms + 90e3, id: channelId, miner: o.miner, escrow: o.maxFlop, indexDelayMs: 60e3 };
+      throw Object.assign(new Error(`cooperative settlement outcome unknown; inspect finalized history before recovery (channel ${channelId})`), {
+        channelId: hexToU8a(channelId),
+        diagnostics: { version: 1, failure: { stage: "settlement", code: "RECONCILIATION_UNKNOWN" }, recovery: { stage: "cooperative_settlement", code: "RECONCILIATION_UNKNOWN", outcome: "unknown" } },
+      });
+    },
+    reconUnseen: async (o) => {
+      const channelId = await open(o);
+      chain.settleAt = { ms: clock.ms + 90e3, id: channelId, miner: o.miner, escrow: o.maxFlop, indexDelayMs: 3600e3 };
+      throw Object.assign(new Error(`cooperative settlement outcome unknown; inspect finalized history before recovery (channel ${channelId})`), {
+        channelId: hexToU8a(channelId),
+        diagnostics: { version: 1, failure: { stage: "settlement", code: "RECONCILIATION_UNKNOWN" }, recovery: { stage: "cooperative_settlement", code: "RECONCILIATION_UNKNOWN", outcome: "unknown" } },
+      });
+    },
     reconNever: async (o) => {
       const channelId = await open(o);
       throw Object.assign(new Error(`cooperative settlement outcome unknown; inspect finalized history before recovery (channel ${channelId})`), {
@@ -247,10 +273,11 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     getDirectSessionDiagnostics: (e) => e?.diagnostics,
     claimTestnetAgentFunds: async (address, cfg) => {
       assert.equal(address, agent.address);
-      const signature = cfg.sign(new TextEncoder().encode(`claim ${cfg.nonce}`));
-      assert.equal(signature.length, 64);
-      assert.equal(cfg.timeout, 90000);
-      calls.push(["claim", cfg.nonce]);
+      const signature = await cfg.sign(new TextEncoder().encode(`claim ${cfg.nonce}`));
+      assert.match(signature, /^0x[0-9a-f]{128}$/);
+      assert.equal(cfg.timeout, 120000);
+      assert.equal(cfg.retryBusy, true);
+      calls.push(["claim", cfg.nonce, signature]);
       const r = faucet.shift() ?? { success: true, outcome: "accepted", amount: 10, txHash: "0xgrant" };
       if (r.success) chain.balance += parseFlop(String(r.amount));
       return { ...r, nonce: cfg.nonce };
@@ -262,11 +289,11 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     chain.block += BigInt(Math.round(ms / 1160));
     if (chain.lagUntil !== null && clock.ms >= chain.lagUntil) chain.lag = 0n;
     if (chain.settleAt !== null && clock.ms >= chain.settleAt.ms) {
-      const { id, miner, escrow } = chain.settleAt;
+      const { id, miner, escrow, indexDelayMs = 0 } = chain.settleAt;
       chain.channels.delete(id);
       net.extra.set(miner, [...(net.extra.get(miner) ?? []), {
         channelId: id, paymentStatus: "PAID", status: "settled", escrow: escrow.toString(), minerPaid: ((escrow * 85n) / 100n).toString(),
-        openedAt: clock.ms - 60e3, updatedAt: clock.ms, agent: "me",
+        openedAt: clock.ms - 60e3, updatedAt: clock.ms, agent: "me", visibleAt: clock.ms + indexDelayMs,
       }]);
       chain.settleAt = null;
     }
@@ -592,6 +619,43 @@ test("spend: a payment the SDK could not confirm is watched, and counted when th
   assert.equal(entry.minerPaid, "42500000000000000");
 });
 
+test("spend: a payment FLOPScan shows a minute late is still counted", async () => {
+  const w = world({ sessions: ["reconLate"] });
+  const { out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.match(out, /Miner ödemeyi zincire yazdı ✓ \(miner'a 0\.0425 FLOP\)/);
+  assert.doesNotMatch(out, /Kanal kapalı; kilitli para kalmadı/);
+  assert.match(out, /Özet: 1 oturum tamam, 0 olmadı\. Harcanan: 0\.0500 FLOP\./);
+  assert.equal(journalOf().channels[0].status, "settled");
+});
+
+test("spend: a payment FLOPScan does not show yet is named as unclear, and counted later by status", async () => {
+  const w = world({ sessions: ["reconUnseen"] });
+  const { out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.match(out, /Kanal kapandı, kilitli para kalmadı; ödemenin miner'a gidip gitmediği FLOPScan'de henüz görünmüyor/);
+  assert.doesNotMatch(out, /Kanal kapalı; kilitli para kalmadı/);
+  assert.match(out, /Özet: 0 oturum tamam, 1 olmadı\./);
+  assert.equal(journalOf().channels[0].outcomeUnknown, true);
+  const early = await run(w, ["status", "--keystore", keystore]);
+  assert.match(early.out, /Kayıt: 0 tamamlanmış oturum/);
+  w.clock.ms += 3600e3;
+  const later = await run(w, ["status", "--keystore", keystore]);
+  assert.match(later.out, /Önceki bir oturumun ödemesi FLOPScan'de göründü ✓ \(kanal 0x[0-9a-f]{8}…, miner'a 0\.0425 FLOP\); tamam sayıldı\./);
+  assert.match(later.out, /Kayıt: 1 tamamlanmış oturum/);
+  const entry = journalOf().channels[0];
+  assert.equal(entry.status, "settled");
+  assert.equal(entry.outcomeUnknown, undefined);
+  const again = await run(w, ["status", "--keystore", keystore]);
+  assert.doesNotMatch(again.out, /Önceki bir oturumun ödemesi/, "counted once");
+});
+
+test("spend: a long reply limit gets a note about the SDK's 60 s wait", async () => {
+  const w = world();
+  const long = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-tokens", "4096"]);
+  assert.match(long.out, /Not: --max-tokens 4096 uzun bir yanıt ister\. SDK miner'ın yanıtını en fazla 60 sn bekler/);
+  const short = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-tokens", "1024"]);
+  assert.doesNotMatch(short.out, /uzun bir yanıt/);
+});
+
 test("spend: a payment that never lands is refunded at the deadline", async () => {
   const w = world({ sessions: ["reconNever"] });
   const { out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
@@ -612,6 +676,67 @@ test("claim: a busy faucet is tried again with a higher nonce each time", async 
   assert.ok(nonces[0] < nonces[1] && nonces[1] < nonces[2], "each try signs a higher nonce");
   assert.equal(String(nonces[0]).length, 19, "nanosecond nonce, like DID Studio");
   assert.equal(journalOf().faucet, null);
+});
+
+const CAPACITY_FULL = { success: false, outcome: "refused", status: 503, reason: "faucet_busy", queue: "busy", error: "Faucet request failed: HTTP 503 - Claim capacity full. This attempt was not forwarded.", retryAfterSeconds: 20 };
+const STILL_PENDING = { success: false, outcome: "unknown", status: 202, retryAfterSeconds: 3, error: "Faucet request outcome unknown: Error: Grant still pending" };
+const claimsOf = (w) => w.calls.filter((c) => c[0] === "claim");
+
+test("claim: a full faucet gets the same signed request again, and a queued claim is followed to its grant", async () => {
+  const w = world({ faucet: [CAPACITY_FULL, STILL_PENDING, { success: true, outcome: "accepted", amount: 10, txHash: "0xok", transferStatus: "included" }] });
+  const { out } = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(out, /Faucet'in kapasitesi dolu, talep içeri girmedi \(hiçbir şey ödenmedi\); 60 sn sonra aynı talep yeniden gönderiliyor \(1\/4\)/);
+  assert.match(out, /Talep faucet'in sırasında, hibe henüz gönderilmedi; 60 sn sonra aynı talep yeniden soruluyor \(2\/4; iki kez ödenmez\)/);
+  assert.match(out, /Faucet kabul etti: 10 FLOP \(işlem 0xok\)/);
+  const claims = claimsOf(w);
+  assert.equal(claims.length, 3);
+  assert.equal(new Set(claims.map((c) => c[1])).size, 1, "one nonce");
+  assert.equal(new Set(claims.map((c) => c[2])).size, 1, "one signature: the same signed request");
+  assert.equal(journalOf().faucet, null);
+});
+
+test("claim: a claim still queued keeps its nonce and signature; the next claim shows the grant", async () => {
+  const pending = { success: false, outcome: "unknown", reason: "grant_pending", status: 503, retryAfterSeconds: 5, error: "Claim status unavailable. Reconcile the original nonce." };
+  const w = world({ faucet: [STILL_PENDING, pending, STILL_PENDING, STILL_PENDING, { success: true, outcome: "accepted", amount: 10, txHash: "0xlater" }] });
+  const first = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(first.out, /Talep faucet'in sırasında; hibe sırası gelince bu cüzdana gönderilir\. Birkaç dakika sonra claim'i yeniden çalıştır/);
+  assert.doesNotMatch(first.out, /Faucet vermedi|meşgul/);
+  const kept = journalOf().faucet;
+  assert.equal(kept.nonce, claimsOf(w)[0][1]);
+  assert.match(kept.signature, /^0x[0-9a-f]{128}$/);
+  w.clock.ms += 10 * 60e3;
+  const second = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(second.out, /Faucet kabul etti: 10 FLOP \(işlem 0xlater\)/);
+  const claims = claimsOf(w);
+  assert.equal(claims.length, 5);
+  assert.equal(new Set(claims.map((c) => `${c[1]} ${c[2]}`)).size, 1, "the same nonce and signature every time");
+  assert.equal(journalOf().faucet, null);
+});
+
+test("claim: a receipt outranks its status read; a failed transfer is final and signs a higher nonce", async () => {
+  const blockedRead = { success: false, outcome: "unknown", reason: "grant_pending", status: 403, error: "Claim status unavailable. Reconcile the original nonce." };
+  const failed = { success: false, outcome: "refused", status: 502, reason: "transfer_failed", error: "Faucet request failed: HTTP 502 - transfer failed" };
+  const w = world({ faucet: [blockedRead, failed, { success: true, outcome: "accepted", amount: 10, txHash: "0xok" }] });
+  const { out } = await run(w, ["claim", "--keystore", keystore, "--lang", "en"]);
+  assert.doesNotMatch(out, /Cloudflare/);
+  assert.match(out, /The claim is in the faucet's queue and the grant is not sent yet; asking again with the same request in 60 s \(1\/4; it is never paid twice\)/);
+  assert.match(out, /The faucet could not send the grant \(nothing was paid\); trying again with a new claim number in 60 s \(2\/4\)/);
+  assert.match(out, /Faucet accepted: 10 FLOP \(tx 0xok\)/);
+  const claims = claimsOf(w).map((c) => [BigInt(c[1]), c[2]]);
+  assert.equal(claims[0][0], claims[1][0], "the queued claim is asked again as it is");
+  assert.ok(claims[2][0] > claims[1][0], "a higher nonce after the failed transfer");
+  assert.notEqual(claims[2][1], claims[1][1]);
+});
+
+test("claim --retry-minutes asks a full faucet with the same request until it takes the claim", async () => {
+  const w = world({ faucet: [CAPACITY_FULL, CAPACITY_FULL, CAPACITY_FULL, STILL_PENDING, { success: true, outcome: "accepted", amount: 10, txHash: "0xok" }] });
+  const { out } = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "30"]);
+  assert.match(out, /… 1\. deneme: faucet meşgul \(kapasite dolu\); yaklaşık 30 dk daha denenecek/);
+  assert.match(out, /… 4\. deneme: talep faucet'in sırasında, hibe henüz gönderilmedi; aynı talep yeniden sorulacak/);
+  assert.match(out, /Faucet kabul etti: 10 FLOP/);
+  const claims = claimsOf(w);
+  assert.equal(claims.length, 5);
+  assert.equal(new Set(claims.map((c) => `${c[1]} ${c[2]}`)).size, 1, "the same signed request throughout");
 });
 
 test("claim: a faucet busy to the end pays nothing and keeps no nonce", async () => {
