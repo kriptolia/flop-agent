@@ -266,7 +266,7 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       assert.equal(typeof o.maxFlop, "bigint");
       assert.equal(o.maxDurationSeconds, 1200);
       assert.match(o.endpoint, /^https:\/\//);
-      calls.push(["session", o.miner, o.maxFlop, o.prompt]);
+      calls.push(["session", o.miner, o.maxFlop, o.prompt, o.maxFeeMultiplierRaw]);
       const next = sessions.shift() ?? "success";
       return behaviours[next](o);
     },
@@ -685,7 +685,7 @@ const claimsOf = (w) => w.calls.filter((c) => c[0] === "claim");
 test("claim: a full faucet gets the same signed request again, and a queued claim is followed to its grant", async () => {
   const w = world({ faucet: [CAPACITY_FULL, STILL_PENDING, { success: true, outcome: "accepted", amount: 10, txHash: "0xok", transferStatus: "included" }] });
   const { out } = await run(w, ["claim", "--keystore", keystore]);
-  assert.match(out, /Faucet'in kapasitesi dolu, talep içeri girmedi \(hiçbir şey ödenmedi\); 60 sn sonra aynı talep yeniden gönderiliyor \(1\/4\)/);
+  assert.match(out, /Faucet'in kapasitesi dolu, talep içeri girmedi \(hiçbir şey ödenmedi\); 20 sn sonra aynı talep yeniden gönderiliyor \(1\/4\)/, "the faucet's Retry-After, not a full minute");
   assert.match(out, /Talep faucet'in sırasında, hibe henüz gönderilmedi; 60 sn sonra aynı talep yeniden soruluyor \(2\/4; iki kez ödenmez\)/);
   assert.match(out, /Faucet kabul etti: 10 FLOP \(işlem 0xok\)/);
   const claims = claimsOf(w);
@@ -755,7 +755,7 @@ test("claim --retry-minutes keeps asking a full queue with new nonces until a pl
   const w = world({ faucet: [full, full, full, full, full, { success: true, outcome: "accepted", amount: 10, txHash: "0xok" }] });
   const start = w.clock.ms;
   const { out } = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "6"]);
-  assert.match(out, /meşgulse 6 dakika boyunca dakikada bir denenecek/);
+  assert.match(out, /meşgulse 6 dakika boyunca tekrar denenecek/);
   assert.match(out, /… 1\. deneme: faucet meşgul \(kuyruk dolu\); yaklaşık 6 dk daha denenecek/);
   assert.match(out, /Faucet kabul etti: 10 FLOP \(işlem 0xok\)/);
   const nonces = w.calls.filter((c) => c[0] === "claim").map((c) => BigInt(c[1]));
@@ -881,7 +881,7 @@ test("claim: a faucet that cannot be reached is named plainly, and nothing is ke
   assert.equal(journalOf().faucet, null);
 });
 
-test("claim --retry-minutes runs at most 180 minutes and keeps the Mac awake; a plain claim does not", async () => {
+test("claim --retry-minutes runs at most 720 minutes and keeps the Mac awake; a plain claim does not", async () => {
   const w = world();
   let awake = 0;
   w.deps.keepAwake = () => {
@@ -889,7 +889,7 @@ test("claim --retry-minutes runs at most 180 minutes and keeps the Mac awake; a 
     return true;
   };
   const { out } = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "999"]);
-  assert.match(out, /meşgulse 180 dakika boyunca dakikada bir denenecek/);
+  assert.match(out, /meşgulse 720 dakika boyunca tekrar denenecek/);
   assert.match(out, /Mac bu deneme bitene kadar uykuya geçmeyecek; kapağı kapatma/);
   assert.match(out, /Faucet kabul etti: 10 FLOP/);
   assert.equal(awake, 1);
@@ -923,7 +923,7 @@ test("claim: the faucet's own refusals stop at once and say why, even when they 
   const walletCap = { success: false, outcome: "refused", status: 429, reason: "agent_daily_cap", error: "Faucet request failed: HTTP 429 - This wallet already claimed in the last 24 hours", retryAfterSeconds: 43200, nextEligibleAt: at };
   const w = world({ faucet: [walletCap, walletCap] });
   const one = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "120"]);
-  assert.ok(one.out.includes(`Bu cüzdan 24 saatlik sınırına ulaştı (ilk hibe de sayılır). Bir sonraki talep: ${local(at, "tr-TR")}`), one.out);
+  assert.ok(one.out.includes(`Bu cüzdan 24 saatlik sınırına ulaştı (24 saatte en çok 1000 FLOP). Bir sonraki talep: ${local(at, "tr-TR")}`), one.out);
   assert.doesNotMatch(one.out, /çok sık istek/);
   assert.equal(w.calls.filter((c) => c[0] === "claim").length, 1, "no retry into the wallet's own cap");
   assert.equal(journalOf().faucet, null);
@@ -937,7 +937,7 @@ test("claim: the faucet's own refusals stop at once and say why, even when they 
   const noSpend = { success: false, outcome: "refused", status: 403, reason: "agent_spend_missing", action: "fix_request", error: "Faucet request failed: HTTP 403 - The previous grant has no settled spend" };
   const w3 = world({ faucet: [noSpend] });
   const three = await run(w3, ["claim", "--keystore", keystore, "--lang", "en"]);
-  assert.match(three.out, /No 10 FLOP: the faucet sees no settled payment to a miner since your last grant/);
+  assert.match(three.out, /No grant: the faucet sees less than 0\.425 FLOP of settled payments to independent miners since your last grant/);
   assert.doesNotMatch(three.out, /Cloudflare/);
   assert.equal(journalOf().faucet, null);
 });
@@ -992,10 +992,121 @@ test("spend: the SDK's fee ceiling stops the run at once; nothing is paid and no
   assert.equal(w.calls.filter((c) => c[0] === "session").length, 1, "no other miner is tried");
   assert.doesNotMatch(out, /Oturum olmadı|Üst üste/);
   assert.equal(existsJournal(), false, "nothing was submitted, nothing journaled");
+  assert.match(out, /Yine de harcamak istersen komutun sonuna --max-fee-multiplier 100 ekle/);
+
+  const raised = world({ sessions: ["feeCap"] });
+  const r = await run(raised, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "1", "--max-fee-multiplier", "60"]);
+  assert.match(r.out, /SDK'sı 50x üstünde yeni oturum açmıyor/);
+  assert.doesNotMatch(r.out, /--max-fee-multiplier 100 ekle/, "no hint once the user set a ceiling");
 
   const en = world({ sessions: ["feeCap"] });
   const e = await run(en, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "1", "--lang", "en"]);
   assert.match(e.out, /The network fee multiplier is 62\.3x right now; FLOP's SDK opens no new session above 50x\./);
+});
+
+/** The chain's fee multiplier for the test world, one value per read (the last one stays). */
+const multiplierProbe = (values) => ({ nextFeeMultiplier: async () => ({ toString: () => String(values.length > 1 ? values.shift() : values[0]) }) });
+const X = (n) => BigInt(Math.round(n * 10)) * 10n ** 17n;
+
+test("spend above 50x: an attended run warns with the fee and asks; yes lifts the ceiling to 100x, no stops", async () => {
+  const w = world({ sessions: ["success"] });
+  w.api.query.transactionPayment = multiplierProbe([X(96.5)]);
+  w.api.tx = feeProbe([parseFlop("0.22")]);
+  const asked = [];
+  w.deps.confirm = async (question) => {
+    asked.push(question);
+    return true;
+  };
+  const yes = await run(w, ["spend", "--keystore", keystore, "--no-github", "--sessions", "1", "--per-session", "1", "--max-per-session", "1.1", "--budget", "1"]);
+  assert.equal(yes.code, 0, yes.out);
+  assert.match(yes.out, /Ağ ücreti çarpanı şu an 96\.5x\. 50 katın üstünde harcamayı tavsiye etmiyoruz: şu an işlem başına ~0\.2200 FLOP, oturum başına ~0\.4400 FLOP ücret ödenir/);
+  assert.deepEqual(asked.map((q) => q.split(" (")[0].slice(0, 30)), ["Yine de devam edilsin mi?", "Plan: miner'lara en çok 1.0000"]);
+  assert.doesNotMatch(yes.out, /Ağ ücretleri şu an çok yüksek/, "one warning, not two");
+  assert.deepEqual(w.calls.filter((c) => c[0] === "session").map((c) => c[4]), [100n * 10n ** 18n]);
+
+  const n = world({ sessions: ["success"] });
+  n.api.query.transactionPayment = multiplierProbe([X(96.5)]);
+  n.api.tx = feeProbe([parseFlop("0.22")]);
+  n.deps.confirm = async () => false;
+  const no = await run(n, ["spend", "--keystore", keystore, "--no-github", "--sessions", "1"]);
+  assert.match(no.out, /Yine de devam edilsin mi|İptal edildi\./);
+  assert.match(no.out, /İptal edildi\./);
+  assert.equal(n.calls.some((c) => c[0] === "session"), false, "nothing is paid");
+});
+
+test("spend above 50x: an unattended run does not go on unless the user set the ceiling; a rise during a run stops it", async () => {
+  const w = world({ sessions: ["success", "success"] });
+  w.api.query.transactionPayment = multiplierProbe([X(72)]);
+  w.api.tx = feeProbe([parseFlop("0.17")]);
+  const stopped = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.equal(stopped.code, 0, stopped.out);
+  assert.match(stopped.out, /Ağ ücreti çarpanı şu an 72x\. 50 katın üstünde harcamayı tavsiye etmiyoruz/);
+  assert.match(stopped.out, /--yes ile çalışırken araç 50 katın üstünde harcamaz\. Yine de harcamak için komutun sonuna --max-fee-multiplier 100 ekle\./);
+  assert.equal(w.calls.some((c) => c[0] === "session"), false);
+
+  const set = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--per-session", "0.5", "--budget", "1", "--max-fee-multiplier", "100"]);
+  assert.equal(set.code, 0, set.out);
+  assert.doesNotMatch(set.out, /tavsiye etmiyoruz|Ağ ücretleri şu an çok yüksek/, "a ceiling the user set accepts the fees under it");
+  assert.deepEqual(w.calls.filter((c) => c[0] === "session").map((c) => c[4]), [100n * 10n ** 18n]);
+
+  const rise = world({ sessions: ["success", "success"] });
+  rise.api.query.transactionPayment = multiplierProbe([X(30), X(64)]); // at the start, then before the second session
+  rise.api.tx = feeProbe([parseFlop("0.07")]);
+  const r = await run(rise, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "2", "--per-session", "0.5", "--budget", "1", "--ignore-fees"]);
+  assert.equal(rise.calls.filter((c) => c[0] === "session").length, 1, r.out);
+  assert.match(r.out, /Ağ ücreti çarpanı şu an 64x\. 50 katın üstünde harcamayı tavsiye etmiyoruz/);
+  assert.match(r.out, /Özet: 1 oturum tamam/);
+});
+
+test("spend --max-fee-multiplier hands the ceiling to the SDK; a bad value stops with a plain message", async () => {
+  const w = world({ sessions: ["success", "success", "success"] });
+  const plain = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.equal(plain.code, 0, plain.out);
+  const hundred = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-fee-multiplier", "100"]);
+  assert.equal(hundred.code, 0, hundred.out);
+  const comma = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-fee-multiplier", "96,5"]);
+  assert.equal(comma.code, 0, comma.out);
+  assert.deepEqual(w.calls.filter((c) => c[0] === "session").map((c) => c[4]), [undefined, 100n * 10n ** 18n, 9650n * 10n ** 16n]);
+  for (const bad of ["150", "0.5", "çok"]) {
+    const b = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--max-fee-multiplier", bad]);
+    assert.equal(b.code, 1);
+    assert.match(b.out, /Hata: --max-fee-multiplier için 1 ile 100 arasında bir sayı yaz, ör\. 100/);
+  }
+  assert.equal(w.calls.filter((c) => c[0] === "session").length, 3, "a bad value pays nothing");
+});
+
+test("a dropped connection is waited out; a long outage is named plainly", async () => {
+  const w = world();
+  const account = w.api.query.system.account;
+  let drops = 2;
+  w.api.query.system.account = async (...a) => {
+    if (drops > 0) {
+      drops--;
+      throw new Error("WebSocket is not connected");
+    }
+    return account(...a);
+  };
+  const short = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(short.code, 0, short.out);
+  assert.equal((short.out.match(/FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor \(en çok 15 dk\)/g) ?? []).length, 1);
+  assert.match(short.out, /Bakiye: 2(\.0+)? FLOP/);
+
+  w.api.query.system.account = async () => {
+    throw new Error("No response received from RPC endpoint in 60s");
+  };
+  const start = w.clock.ms;
+  const long = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(long.code, 1);
+  assert.match(long.out, /Hata: FLOP ağıyla bağlantı uzun süredir yok \(wss:\/\/testnet\.flop\.network\)\. Ağ düzelince komutu yeniden çalıştır/);
+  assert.ok(w.clock.ms - start >= 15 * 60e3, "it waited about 15 minutes first");
+});
+
+test("claim: a full faucet is asked again no sooner than its 10 s per-IP cooldown", async () => {
+  const quick = { ...CAPACITY_FULL, retryAfterSeconds: 3 };
+  const w = world({ faucet: [quick, { success: true, outcome: "accepted", amount: 10, txHash: "0xok" }] });
+  const { out } = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(out, /10 sn sonra aynı talep yeniden gönderiliyor \(1\/4\)/);
+  assert.match(out, /Faucet kabul etti: 10 FLOP/);
 });
 
 test("a newer version on GitHub is announced after the command, checked at most every 6 hours, and can be turned off", async () => {

@@ -55,7 +55,7 @@ export function parseArgs(argv) {
 export const KNOWN_OPTIONS = [
   "keystore", "budget", "per-session", "max-per-session", "sessions", "model", "prompt", "max-tokens", "claim",
   "allow-unproven", "no-wait", "no-github", "send", "wait", "yes", "lang", "rpc", "limit", "pause", "help", "version", "all", "retry-minutes",
-  "ignore-fees",
+  "ignore-fees", "max-fee-multiplier",
 ];
 
 /** True when version `a` (x.y.z) is newer than `b`. */
@@ -261,14 +261,14 @@ export function cleanReply(text) {
 
 export const PROMPTS = {
   tr: [
-    "Bana bugün için kısa bir motivasyon cümlesi yaz.",
+    "Güneş paneli elektriği nasıl üretir? Kısaca anlat.",
     "Blokzincir nedir? İki cümleyle açıkla.",
     "Yapay zeka ajanı ne demek? Kısaca anlat.",
     "Verimli çalışmak için üç kısa öneri ver.",
     "GPU ile CPU arasındaki farkı tek cümleyle açıkla.",
   ],
   en: [
-    "Write one short motivating sentence for today.",
+    "How does a solar panel make electricity? Explain briefly.",
     "What is a blockchain? Explain in two sentences.",
     "What is an AI agent? Explain briefly.",
     "Give three short tips for focused work.",
@@ -284,7 +284,7 @@ Kullanım: node kfa.mjs <komut> [seçenekler]
 Komutlar:
   miners   Miner'ları kontrol edip sıralar (para harcamaz, cüzdan gerekmez)
   status   Bakiye, kayıt defteri ve bekleyen kanallar
-  claim    Faucet'ten agent hibesi ister (ilk seferde 1 FLOP; sonra 24 saatte bir 10 FLOP, arada ücretli bir oturum gerekir)
+  claim    Faucet'ten agent hibesi ister (ilk seferde 1 FLOP; sonra son hibeden beri ödediğinin 2 katı, en az 10 FLOP; arada ödemesi kesinleşmiş bir oturum gerekir)
   spend    En uygun miner'la ödemeli oturumlar açar; takılan kanalı kendisi iade eder
   recover  Bekleyen kanalları kontrol eder; süresi dolanı iade eder
 
@@ -300,9 +300,10 @@ Seçenekler:
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
-  --retry-minutes <dk>      claim: faucet meşgulse bu kadar dakika boyunca dakikada bir dener (en çok 180)
+  --retry-minutes <dk>      claim: faucet meşgulse bu kadar dakika boyunca tekrar dener (en çok 720)
   --no-wait                 spend: takılan kanalın iadesini bekleme (sonra recover)
   --ignore-fees             spend: ağ ücretleri yüksekken de harca (normalde --yes ile başlamaz)
+  --max-fee-multiplier <x>  spend: SDK'nın ücret çarpanı sınırı (varsayılan 50, en çok 100); yüksek ücreti kabul ediyorsan yükselt
   --send                    recover: iadeyi gönder (yoksa yalnız gösterir)
   --wait                    recover: süre dolana kadar bekleyip iadeyi gönder
   --yes                     onay sormadan başla
@@ -339,6 +340,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     noMinerRetry: "Uygun miner yok; {sec} sn sonra tekrar bakılacak...",
     plan: "Plan: miner'lara en çok {budget} FLOP, oturum başı {per}–{max} FLOP (miner'ın istediği kadar), en çok {sessions} oturum (ücretler ayrı). Başlansın mı? (e/h) ",
     aborted: "İptal edildi.",
+    feeAbove: "Ağ ücreti çarpanı şu an {now}. 50 katın üstünde harcamayı tavsiye etmiyoruz: şu an işlem başına ~{tx} FLOP, oturum başına ~{session} FLOP ücret ödenir (ödemeye ek; ücret voucher'a da faucet hibesine de sayılmaz).",
+    feeAboveAsk: "Yine de devam edilsin mi? (e/h) ",
+    feeAboveYes: "--yes ile çalışırken araç 50 katın üstünde harcamaz. Yine de harcamak için komutun sonuna --max-fee-multiplier {max} ekle.",
     sessionStart: "[{n}] {host} · {model} · ödeme {escrow} FLOP\n     Soru: {prompt}",
     heartbeat: "     … {min} dk; kanal: {state} (blok {block})",
     sessionOk: "[{n}] Tamam ✓ ödeme kesinleşti (miner'a {paid} FLOP). Kanal {channel}",
@@ -369,7 +373,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     faucetRetry: "     Faucet yanıt veremedi; {sec} sn sonra aynı istek tekrar gönderiliyor ({attempt}/{max})...",
     faucetBusyFinal: "Faucet şu an meşgul ({detail}); hiçbir şey ödenmedi. Birkaç saat sonra claim'i yeniden çalıştır ya da daha uzun denemesi için komutun sonuna --retry-minutes 180 ekle.",
     faucetBusyFinalPatient: "{n} denemede faucet'te yer açılmadı ({detail}); hiçbir şey ödenmedi. Birkaç saat sonra yeniden dene.",
-    claimingPatient: "Faucet'ten agent hibesi isteniyor; meşgulse {min} dakika boyunca dakikada bir denenecek (durdurmak için Ctrl+C)...",
+    claimingPatient: "Faucet'ten agent hibesi isteniyor; meşgulse {min} dakika boyunca tekrar denenecek (durdurmak için Ctrl+C)...",
     claimPatientProgress: "     … {n}. deneme: faucet meşgul ({detail}); yaklaşık {left} dk daha denenecek...",
     queueFull: "kuyruk dolu",
     capacityFull: "kapasite dolu",
@@ -387,12 +391,17 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimUnreachable: "Faucet'e ulaşılamadı ({detail}); talep gitmedi, hiçbir şey ödenmedi. İnternet bağlantını kontrol et ve claim'i yeniden çalıştır.",
     keepAwake: "     Mac bu deneme bitene kadar uykuya geçmeyecek; kapağı kapatma.",
     spendNotFinal: "Dikkat: {n} oturumun ödemesi henüz kesinleşmedi (itiraz süresi sürüyor). Faucet'in 10 FLOP'u kesinleşmiş ödeme ister; süre dolunca bir sonraki claim ya da spend bunu kendisi kesinleştirir (hemen beklemek için: recover --wait).",
-    needFinalSpend: "Faucet 10 FLOP vermedi: son hibeden sonra bir miner'a kesinleşmiş ödeme görünmüyor. Önce spend ile bir oturum tamamla (yarım kalan varsa recover --wait), birkaç dakika sonra claim'i yeniden çalıştır.",
-    walletCap: "Bu cüzdan 24 saatlik sınırına ulaştı (ilk hibe de sayılır). Bir sonraki talep: {at} (bilgisayarının saatiyle).",
+    needFinalSpend: "Faucet hibe vermedi: son hibeden sonra bağımsız miner'lara en az 0,425 FLOP kesinleşmiş ödeme görünmüyor. Önce spend ile bir oturum tamamla (yarım kalan varsa recover --wait), birkaç dakika sonra claim'i yeniden çalıştır.",
+    walletCap: "Bu cüzdan 24 saatlik sınırına ulaştı (24 saatte en çok 1000 FLOP). Bir sonraki talep: {at} (bilgisayarının saatiyle).",
     faucetDailyCap: "Faucet'in herkes için ortak günlük sınırı doldu; hiçbir şey ödenmedi. {at} sonrasında claim'i yeniden çalıştır (bilgisayarının saatiyle); araç aynı talebi gönderir.",
     faucetBlocked: "Faucet'in önündeki Cloudflare bu bağlantıyı engelledi ({detail}); talep faucet'e ulaşmadı. Tekrar tekrar denemek işe yaramaz: birkaç saat sonra bir kez dene; sürerse FLOP'un düzeltmesi gerekir (flop-labs/network #2203).",
     locale: "tr-TR",
     rpcUnreachable: "FLOP ağına bağlanılamadı ({rpc}): ağ şu an çok yavaş ya da yanıt vermiyor. Birkaç dakika sonra tekrar dene.",
+    rpcWait: "     FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor (en çok {min} dk)...",
+    rpcLost: "FLOP ağıyla bağlantı uzun süredir yok ({rpc}). Ağ düzelince komutu yeniden çalıştır; yarım kalan kanal varsa önce recover --wait.",
+    badFeeCeiling: "--max-fee-multiplier için 1 ile {max} arasında bir sayı yaz, ör. 100 (yazılan: \"{value}\").",
+    feeCapHint: "Yine de harcamak istersen komutun sonuna --max-fee-multiplier {max} ekle; ücret şu an oturum başına ~{session} FLOP (ödemeye ek).",
+    feeCapHintPlain: "Yine de harcamak istersen komutun sonuna --max-fee-multiplier {max} ekle (ücretler yüksek; ödemeye ek).",
     faucetLimitedFor: "Faucet bu internet bağlantısını kısa süreliğine sınırladı (HTTP 429, çok sık istek). {min} dakika sonra claim'i bir kez çalıştır; araç aynı talebi gönderir.",
     faucetLimited: "Faucet bu internet bağlantısını kısa süreliğine sınırladı (HTTP 429, çok sık istek). 15–30 dakika bekle, sonra claim'i bir kez çalıştır; araç aynı talebi gönderir.",
     claimOk: "Faucet kabul etti: {amount} FLOP (işlem {tx})",
@@ -470,7 +479,7 @@ Usage: node kfa.mjs <command> [options]
 Commands:
   miners   Check and rank miners (spends nothing, no wallet needed)
   status   Balance, journal and pending channels
-  claim    Ask the faucet for the agent grant (1 FLOP first; then 10 FLOP every 24 hours, with a paid session in between)
+  claim    Ask the faucet for the agent grant (1 FLOP first; then twice what you paid since the last grant, at least 10 FLOP; a settled session in between)
   spend    Open paid sessions with the best miner; refunds a stuck channel by itself
   recover  Check pending channels; refund the expired ones
 
@@ -486,9 +495,10 @@ Options:
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
-  --retry-minutes <min>     claim: while the faucet is busy, keep trying about once a minute for this many minutes (at most 180)
+  --retry-minutes <min>     claim: while the faucet is busy, keep trying for this many minutes (at most 720)
   --no-wait                 spend: do not wait to refund a stuck channel (run recover later)
   --ignore-fees             spend: spend even while network fees are high (otherwise --yes does not start)
+  --max-fee-multiplier <x>  spend: the SDK's fee multiplier ceiling (default 50; at most 100), if you accept high fees
   --send                    recover: submit (otherwise only shows)
   --wait                    recover: wait until refundable, then submit
   --yes                     start without asking
@@ -525,6 +535,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     noMinerRetry: "No suitable miner; checking again in {sec} s...",
     plan: "Plan: at most {budget} FLOP to miners, {per}–{max} FLOP per session (what the miner asks), at most {sessions} sessions (fees extra). Start? (y/n) ",
     aborted: "Cancelled.",
+    feeAbove: "The network fee multiplier is {now} right now. We do not recommend spending above 50x: fees are now ~{tx} FLOP per transaction, ~{session} FLOP per session (on top of the payment; fees earn no vouchers and do not count toward the faucet grant).",
+    feeAboveAsk: "Continue anyway? (y/n) ",
+    feeAboveYes: "With --yes the tool does not spend above 50x. To spend anyway, add --max-fee-multiplier {max} to the command.",
     sessionStart: "[{n}] {host} · {model} · paying {escrow} FLOP\n     Prompt: {prompt}",
     heartbeat: "     … {min} min; channel: {state} (block {block})",
     sessionOk: "[{n}] Done ✓ payment settled ({paid} FLOP to the miner). Channel {channel}",
@@ -555,7 +568,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     faucetRetry: "     The faucet could not answer; sending the same request again in {sec} s ({attempt}/{max})...",
     faucetBusyFinal: "The faucet is busy right now ({detail}); nothing was paid. Run claim again in a few hours, or add --retry-minutes 180 to the command to keep trying longer.",
     faucetBusyFinalPatient: "No room at the faucet after {n} tries ({detail}); nothing was paid. Try again in a few hours.",
-    claimingPatient: "Asking the faucet for the agent grant; while it is busy, trying about once a minute for {min} minutes (Ctrl+C stops)...",
+    claimingPatient: "Asking the faucet for the agent grant; while it is busy, trying again for {min} minutes (Ctrl+C stops)...",
     claimPatientProgress: "     … try {n}: the faucet is busy ({detail}); about {left} more minutes...",
     queueFull: "queue full",
     capacityFull: "capacity full",
@@ -573,12 +586,17 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimUnreachable: "Could not reach the faucet ({detail}); the claim was not sent and nothing was paid. Check your internet connection and run claim again.",
     keepAwake: "     The Mac will not sleep until this finishes; keep the lid open.",
     spendNotFinal: "Note: {n} session payment(s) are not final yet (the challenge window is still open). The faucet's 10 FLOP needs a settled payment; when the window ends, the next claim or spend finalizes it by itself (to wait now: recover --wait).",
-    needFinalSpend: "No 10 FLOP: the faucet sees no settled payment to a miner since your last grant. Finish a session with spend first (recover --wait for a half-done one), then run claim again in a few minutes.",
-    walletCap: "This wallet has reached its 24-hour limit (the first grant counts too). Next claim: {at} (your computer's clock).",
+    needFinalSpend: "No grant: the faucet sees less than 0.425 FLOP of settled payments to independent miners since your last grant. Finish a session with spend first (recover --wait for a half-done one), then run claim again in a few minutes.",
+    walletCap: "This wallet has reached its 24-hour limit (at most 1000 FLOP in 24 hours). Next claim: {at} (your computer's clock).",
     faucetDailyCap: "The faucet's shared daily limit is used up; nothing was paid. Run claim again after {at} (your computer's clock); the tool sends the same request.",
     faucetBlocked: "Cloudflare in front of the faucet blocked this connection ({detail}); the claim did not reach the faucet. Retrying does not help: try once a few hours later; if it persists, FLOP has to fix it (flop-labs/network #2203).",
     locale: "en-GB",
     rpcUnreachable: "Could not connect to the FLOP network ({rpc}): it is very slow or not answering right now. Try again in a few minutes.",
+    rpcWait: "     The connection to the FLOP network dropped; waiting for it to come back (up to {min} min)...",
+    rpcLost: "No connection to the FLOP network for a long time ({rpc}). Run the command again once it is back; for a half-done channel run recover --wait first.",
+    badFeeCeiling: "--max-fee-multiplier needs a number from 1 to {max}, e.g. 100 (given: \"{value}\").",
+    feeCapHint: "To spend anyway, add --max-fee-multiplier {max} to the command; fees are now ~{session} FLOP per session (on top of the payment).",
+    feeCapHintPlain: "To spend anyway, add --max-fee-multiplier {max} to the command (fees are high; on top of the payment).",
     faucetLimitedFor: "The faucet briefly rate-limited this connection (HTTP 429, too many requests). Run claim once in {min} minutes; the tool sends the same request.",
     faucetLimited: "The faucet briefly rate-limited this connection (HTTP 429, too many requests). Wait 15–30 minutes, then run claim once; the tool sends the same request.",
     claimOk: "Faucet accepted: {amount} FLOP (tx {tx})",

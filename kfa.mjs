@@ -21,7 +21,7 @@ import {
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.16";
+export const VERSION = "0.1.17";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -37,7 +37,19 @@ const FAUCET_ATTEMPTS = 4;
 // One faucet try a minute: the claims reported to land on 1 Dec (flop-labs/network#2203) came at this pace, and
 // with /chain read once per run it is about one request a minute, far below the edge rate limit (15 s drew a 429).
 const CLAIM_SPACING_SECONDS = 60;
-const MAX_RETRY_MINUTES = 180;
+const MAX_RETRY_MINUTES = 720; // --retry-minutes: long enough for a night
+// "Capacity full" in front of the faucet: the same signed request goes again after the faucet's Retry-After, but not
+// sooner than its per-IP cooldown (10 s, /limits) and not later than once a minute.
+const IP_COOLDOWN_SECONDS = 10;
+// The fee ceiling a user may set with --max-fee-multiplier: the runtime caps the multiplier at 100x (1014049).
+const MAX_FEE_CEILING = 100;
+const FIXED = 10n ** 18n; // FixedU128 scale of the fee multiplier
+// FLOP's SDK opens no new session above 50x by default; we do not recommend spending above it either.
+const RECOMMENDED_FEE_CEILING_RAW = 50n * FIXED;
+// A dropped connection to the public RPC: the provider reconnects by itself; chain reads wait this long for it.
+const RPC_RETRY_MS = 15 * 60e3;
+const RPC_RETRY_STEP_MS = 15000;
+const TRANSIENT_RPC = /WebSocket is not connected|disconnected from|No response received from RPC|Abnormal Closure|\b1006\b|socket hang up|ECONNRESET|ETIMEDOUT/i;
 // The SDK (0.17.1) sends async claims when the faucet offers them and follows the receipt for at most this long per
 // call; a claim still queued after that is asked again with the same signed request (same answer, never paid twice).
 const CLAIM_TIMEOUT_MS = 120000;
@@ -70,12 +82,31 @@ export const deps = {
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   keepAwake: () => keepMacAwake(),
+  confirm: (question) => askYesNo(question),
 };
 
 const log = (line = "") => console.log(line);
 const hostOf = (url) => String(url).replace(/^https:\/\//, "");
 const stateDir = () => process.env.KFA_HOME ?? join(homedir(), ".kriptolia-flop-agent");
 const isoNow = () => new Date(deps.now()).toISOString();
+
+/** A chain read that waits out a dropped connection (the provider reconnects by itself), for up to RPC_RETRY_MS. */
+async function rpcRetry(fn, t, maxMs = RPC_RETRY_MS) {
+  const stopAt = deps.now() + maxMs;
+  let noted = false;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (TRANSIENT_RPC.test(String(error?.message ?? error)) === false || deps.now() >= stopAt) throw error;
+      if (noted === false) {
+        log(t("rpcWait", { min: Math.round(maxMs / 60e3) }));
+        noted = true;
+      }
+      await deps.sleep(RPC_RETRY_STEP_MS);
+    }
+  }
+}
 
 async function getJson(url, timeoutMs = 15000) {
   const res = await deps.fetch(url, { headers: { accept: "application/json", "user-agent": UA }, signal: AbortSignal.timeout(timeoutMs) });
@@ -149,7 +180,7 @@ async function askHidden(question) {
   });
 }
 
-async function confirm(question) {
+async function askYesNo(question) {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const answer = (await rl.question(question)).trim().toLowerCase();
   rl.close();
@@ -180,6 +211,17 @@ async function connectReadOnly(rpc) {
 
 async function connectSigner(rpc, pair) {
   return deps.sdk.FlopClient.createWithKeypair(rpc, pair, { expectedGenesisHash: TESTNET_GENESIS });
+}
+
+/** The chain's fee multiplier now (FixedU128 raw units, 1x = 10^18), or null when the chain cannot say. */
+export async function feeMultiplierNow(api) {
+  try {
+    const raw = await api.query.transactionPayment.nextFeeMultiplier();
+    const value = BigInt(raw.toString());
+    return value > 0n ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Spendable balance: free minus frozen. */
@@ -698,16 +740,21 @@ export async function recoverOnce(client, journal, entry, send, t, outcomeWaitMs
 export async function waitAndRefund(client, journal, entry, t, maxWaitMs = 45 * 60e3) {
   const stopAt = deps.now() + maxWaitMs;
   let lastNote = -Infinity;
-  let errors = 0;
+  let failingSince = null;
+  let lastError = -Infinity;
   for (;;) {
     let step = null;
     try {
       step = await recoverOnce(client, journal, entry, true, t, OUTCOME_WAIT_MS);
-      errors = 0;
+      failingSince = null;
     } catch (error) {
-      errors++;
-      log(t("rpcError", { error: String(error?.message ?? error).slice(0, 160) }));
-      if (errors >= 6) {
+      // A dropped connection is waited out (the provider reconnects); a long outage leaves the refund for later.
+      failingSince ??= deps.now();
+      if (deps.now() - lastError >= 120e3) {
+        log(t("rpcError", { error: String(error?.message ?? error).split("\n")[0].slice(0, 160) }));
+        lastError = deps.now();
+      }
+      if (deps.now() - failingSince >= RPC_RETRY_MS) {
         log(t("refundLater"));
         return entry.status;
       }
@@ -881,6 +928,13 @@ function keepMacAwake() {
   }
 }
 
+/** Seconds before the next try: "capacity full" follows the faucet's Retry-After (10–60 s); the rest waits at least a minute. */
+function claimPace(kind, r) {
+  const after = Number(r.retryAfterSeconds);
+  if (kind === "full") return Number.isFinite(after) && after > 0 ? Math.min(CLAIM_SPACING_SECONDS, Math.max(IP_COOLDOWN_SECONDS, after)) : CLAIM_SPACING_SECONDS;
+  return Math.max(CLAIM_SPACING_SECONDS, Number.isFinite(after) ? after : 0);
+}
+
 async function claimGrant(pair, journal, t, retryMinutes = 0) {
   // A saved nonce belongs to a claim with no final answer yet (unknown, or queued at the faucet): it is repeated as it
   // is, with its saved signature, and the faucet answers it again without paying twice.
@@ -936,7 +990,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
           if (wait > MAX_RATE_LIMIT_PAUSE_SECONDS || deps.now() + wait * 1000 > deadline) break;
           log(t("rateLimitedPause", { min: Math.ceil(wait / 60) }));
         } else {
-          wait = Math.min(300, Math.max(CLAIM_SPACING_SECONDS, Number(r.retryAfterSeconds ?? 0)));
+          wait = Math.min(300, claimPace(kind, r));
           if (deps.now() + wait * 1000 > deadline) break;
           const left = Math.max(1, Math.round((deadline - deps.now()) / 60e3));
           if (kind === "noAnswer") log(t("faucetUnreachableRetry", { detail: faucetDetail(r), sec: wait }));
@@ -950,7 +1004,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
       } else {
         const again = ["queued", "full", "busy", "failed"].includes(kind) || (kind === "unclear" && (r.status ?? 0) >= 500);
         if (again === false || attempt >= FAUCET_ATTEMPTS) break;
-        wait = Math.min(120, Math.max(CLAIM_SPACING_SECONDS, Number(r.retryAfterSeconds ?? 0)));
+        wait = Math.min(120, claimPace(kind, r));
         // A busy answer while the faucet holds this nonce goes again as it is ("faucetRetry" says so).
         const line = (queued && kind === "busy") ? "faucetRetry"
           : { queued: "claimQueuedRetry", full: "faucetFullRetry", busy: "faucetBusy", failed: "transferFailedRetry" }[kind] ?? "faucetRetry";
@@ -1043,7 +1097,19 @@ function settings(opts, t) {
     pauseSeconds: whole("pause", 10),
     model: typeof opts.model === "string" ? opts.model : undefined,
     allowUnproven: opts["allow-unproven"] === true,
+    maxFeeMultiplierRaw: feeCeiling(opts, t),
   };
+}
+
+/** --max-fee-multiplier: the SDK's pre-open fee ceiling (default 50x), as FixedU128 raw units; undefined when not set. */
+function feeCeiling(opts, t) {
+  const value = opts["max-fee-multiplier"];
+  if (value === undefined) return undefined;
+  const x = Number(String(value).replace(",", "."));
+  if (typeof value !== "string" || Number.isFinite(x) === false || x < 1 || x > MAX_FEE_CEILING) {
+    throw new Error(t("badFeeCeiling", { value: String(value), max: MAX_FEE_CEILING }));
+  }
+  return BigInt(Math.round(x * 100)) * 10n ** 16n;
 }
 
 function journalSummary(journal) {
@@ -1091,7 +1157,7 @@ async function withWallet(opts, t, fn) {
 
 async function cmdStatus(opts, t) {
   await withWallet(opts, t, async (client, pair, journal) => {
-    log(t("balance", { free: formatFlop(await freeBalance(client.api, pair.address)) }));
+    log(t("balance", { free: formatFlop(await rpcRetry(() => freeBalance(client.api, pair.address), t)) }));
     await recheckUnclear(journal, t);
     const s = journalSummary(journal);
     log(t("journal", { settled: s.settled, spent: formatFlop(s.spent), open: s.open }));
@@ -1123,11 +1189,11 @@ async function cmdClaim(opts, t) {
     await recheckUnclear(journal, t);
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
-    const before = await freeBalance(client.api, pair.address);
+    const before = await rpcRetry(() => freeBalance(client.api, pair.address), t);
     if (await claimGrant(pair, journal, t, retryMinutes)) {
-      await deps.sdk.waitForAvailableBalance(client.api, pair.address, Number(formatFlop(before)) + 0.5, 120000);
+      await deps.sdk.waitForAvailableBalance(client.api, pair.address, Number(formatFlop(before)) + 0.5, 120000).catch(() => false);
     }
-    log(t("balance", { free: formatFlop(await freeBalance(client.api, pair.address)) }));
+    log(t("balance", { free: formatFlop(await rpcRetry(() => freeBalance(client.api, pair.address), t)) }));
   });
 }
 
@@ -1152,13 +1218,14 @@ async function cmdRecover(opts, t) {
 }
 
 /** Run one session; resolves with the SDK result, or rejects with the SDK error or a stall. */
-async function runSession(client, journal, entry, chosen, prompt, maxTokens, t) {
+async function runSession(client, journal, entry, chosen, prompt, maxTokens, t, maxFeeMultiplierRaw) {
   let stalled;
   const stall = new Promise((_, reject) => { stalled = () => reject(Object.assign(new Error("session stalled past the refund point"), { stalled: true })); });
   const stopHeartbeat = startHeartbeat(client.api, entry, t, () => stalled());
   const run = deps.sdk.runDirectSession({
     api: client.api, signer: client.signer, miner: chosen.address, model: chosen.model, prompt: promptFor(chosen.model, prompt),
     maxFlop: chosen.escrow, maxTokens, maxDurationSeconds: SESSION_SECONDS, via: "force", endpoint: chosen.endpoint,
+    ...(maxFeeMultiplierRaw === undefined ? {} : { maxFeeMultiplierRaw }),
     onPrepared: async (intent) => {
       entry.channelId = intent.channelId;
       entry.status = "prepared";
@@ -1192,21 +1259,49 @@ async function cmdSpend(opts, t, lang) {
     // (--yes) does not start and no run goes on, unless the user accepted them (--ignore-fees or "e" at the prompt).
     let ignoreFees = opts["ignore-fees"] === true;
     let reserve = FEE_RESERVE;
+    let lastFees = null;
     const feesNow = async () => {
       const fee = await txFeeNow(client.api, pair.address);
       if (fee === null) return null;
       reserve = maxBig(FEE_RESERVE, 3n * fee); // the open, the close and one refund
-      return { fee, session: 2n * fee, high: 2n * fee * 4n > s.perSession };
+      lastFees = { fee, session: 2n * fee, high: 2n * fee * 4n > s.perSession };
+      return lastFees;
     };
     const balanceNow = async () => {
-      const balance = await freeBalance(client.api, pair.address);
+      const balance = await rpcRetry(() => freeBalance(client.api, pair.address), t);
       return { balance, available: balance > reserve ? balance - reserve : 0n };
     };
-    const startBalance = await freeBalance(client.api, pair.address);
+    const startBalance = await rpcRetry(() => freeBalance(client.api, pair.address), t);
     log(t("balance", { free: formatFlop(startBalance) }));
     if (s.maxTokens > LONG_REPLY_TOKENS) log(t("longReply", { n: s.maxTokens }));
     const fees = await feesNow();
     if (fees !== null) log(t("feeNow", { tx: formatFlop(fees.fee, 4), session: formatFlop(fees.session, 4) }));
+    // Above the fee ceiling (50x unless --max-fee-multiplier says otherwise) the SDK opens no session. We do not
+    // recommend spending there: an attended run says so with the fee and asks; a "yes" lifts the ceiling to the
+    // runtime's 100x cap for this run. An unattended run (--yes) does not go on unless the user set the ceiling.
+    if (s.maxFeeMultiplierRaw !== undefined) ignoreFees = true; // a ceiling the user set accepts the fees under it
+    let ceiling = s.maxFeeMultiplierRaw ?? RECOMMENDED_FEE_CEILING_RAW;
+    let sdkCeiling = s.maxFeeMultiplierRaw;
+    const feeCeilingOk = async () => {
+      const multiplier = await feeMultiplierNow(client.api);
+      if (multiplier === null || multiplier <= ceiling) return true;
+      log(t("feeAbove", {
+        now: multiplierText(multiplier), tx: lastFees ? formatFlop(lastFees.fee, 4) : "?", session: lastFees ? formatFlop(lastFees.session, 4) : "?",
+      }));
+      if (opts.yes === true || ceiling >= BigInt(MAX_FEE_CEILING) * FIXED) {
+        log(t("feeAboveYes", { max: MAX_FEE_CEILING }));
+        return false;
+      }
+      if (await deps.confirm(t("feeAboveAsk")) === false) {
+        log(t("aborted"));
+        return false;
+      }
+      ceiling = BigInt(MAX_FEE_CEILING) * FIXED;
+      sdkCeiling = ceiling;
+      ignoreFees = true; // seen and accepted
+      return true;
+    };
+    if (await feeCeilingOk() === false) return;
     if (fees?.high && ignoreFees === false) {
       log(t("feeHigh"));
       if (opts.yes === true) {
@@ -1215,7 +1310,7 @@ async function cmdSpend(opts, t, lang) {
       }
     }
     if (opts.yes !== true) {
-      const ok = await confirm(t("plan", {
+      const ok = await deps.confirm(t("plan", {
         budget: formatFlop(s.budget, 4), per: formatFlop(s.perSession, 4), max: formatFlop(maxBig(s.perSession, s.maxPerSession), 4), sessions: s.sessions,
       }));
       if (ok === false) {
@@ -1239,12 +1334,13 @@ async function cmdSpend(opts, t, lang) {
         log(t("budgetDone", { spent: formatFlop(spent, 4), budget: formatFlop(s.budget, 4) }));
         break;
       }
-      if (firstRound === false && ignoreFees === false) {
+      if (firstRound === false) {
         const now = await feesNow();
-        if (now?.high) {
+        if (now?.high && ignoreFees === false) {
           log(t("feeRose", { session: formatFlop(now.session, 4) }));
           break;
         }
+        if (await feeCeilingOk() === false) break;
       }
       firstRound = false;
       let { balance, available } = await balanceNow();
@@ -1288,7 +1384,7 @@ async function cmdSpend(opts, t, lang) {
         escrow: chosen.escrow.toString(), status: "starting", createdAt: isoNow(),
       };
       try {
-        const result = await runSession(client, journal, entry, chosen, prompt, s.maxTokens, t);
+        const result = await runSession(client, journal, entry, chosen, prompt, s.maxTokens, t, sdkCeiling);
         entry.channelId ??= u8aToHex(result.channelId);
         entry.seenOnChain = true;
         entry.settleTx = result.settleTx;
@@ -1316,6 +1412,9 @@ async function cmdSpend(opts, t, lang) {
           // The SDK (0.16.0+) refuses a new channel above its fee ceiling before anything is submitted:
           // nothing was paid and the miner is not at fault, so stop the run instead of trying others.
           log(t("feeCap", { now: multiplierText(error.multiplierRaw), max: multiplierText(error.maxMultiplierRaw) }));
+          if (sdkCeiling === undefined) {
+            log(lastFees ? t("feeCapHint", { session: formatFlop(lastFees.session, 4), max: MAX_FEE_CEILING }) : t("feeCapHintPlain", { max: MAX_FEE_CEILING }));
+          }
           break;
         }
         failed++;
@@ -1365,7 +1464,7 @@ async function cmdSpend(opts, t, lang) {
       n++;
       if (n <= s.sessions) await deps.sleep(s.pauseSeconds * 1000);
     }
-    const endBalance = await freeBalance(client.api, pair.address);
+    const endBalance = await rpcRetry(() => freeBalance(client.api, pair.address), t);
     log(t("summary", { ok: settled, fail: failed, spent: formatFlop(spent, 4), before: formatFlop(startBalance, 4), after: formatFlop(endBalance, 4) }));
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
@@ -1427,6 +1526,7 @@ async function runCommand(command, opts, t, lang) {
     // FLOP upgraded the network and this SDK does not know the new runtime: only a newer tool helps.
     if (error?.code === "RUNTIME_INCOMPATIBLE" || /Unsupported runtime spec version/i.test(message)) text = t("runtimeIncompatible", { version: VERSION });
     else if (/RPC unreachable/i.test(message)) text = t("rpcUnreachable", { rpc: opts.rpc });
+    else if (TRANSIENT_RPC.test(message)) text = t("rpcLost", { rpc: opts.rpc });
     console.error(`${t("errorPrefix")}${text}`);
     return 1;
   }
