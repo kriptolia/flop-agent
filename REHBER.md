@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 14 Aralık 2026 · araç sürümü 0.1.17 · [English guide](GUIDE.md)
+Son güncelleme: 14 Aralık 2026 · araç sürümü 0.1.18 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -223,7 +223,7 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.
 
 - Aralık 2026 başında 1 FLOP ve altında isteyen miner çok az; ağ ücretleri yükselince miner'ların çoğu en düşük tutarı birkaç FLOP'a çıkardı. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir). 1 FLOP'luk miner meşgulse birkaç dakika sonra tekrar dene.
 - Araç miner'ın istediğinden fazlasını ödemez ve senin sınırını aşmaz.
-- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat. 12 Aralık'tan beri çarpan gün içinde sık sık 50 katı geçiyor. 50 katın üstünde harcamayı tavsiye etmiyoruz: araç o zaman işlem başına güncel ücreti yazar ve "Yine de devam edilsin mi?" diye sorar; `e` dersen o çalıştırmada 100 kata kadar harcar. `--yes` ile çalışırken 50 katın üstünde harcamaz; yine de harcamak için komutun sonuna `--max-fee-multiplier 100` ekle. Ücret voucher'a da faucet hibesine de sayılmaz. Araç harcamaya başlamadan güncel ücreti yazar. Bir oturumun ücreti ödemesinin dörtte birini geçerse uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
+- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat. 12 Aralık'tan beri çarpan gün içinde sık sık 50 katı geçiyor. Ücretin büyük kısmı kanal açma işleminden gelir; bu işlem ağırdır: 14 Aralık'ta 85–99 katta her oturumda ~0,73–0,84 FLOP tuttu, oturum olmazsa iade işlemi ~0,66–1,35 FLOP daha (kapanışı miner gönderir). Araç harcamaya başlamadan bu iki ücreti yazar, özet satırında da o çalıştırmada ödenen ağ ücretini gösterir. 50 katın üstünde harcamayı tavsiye etmiyoruz: araç o zaman kanal açma ve iade ücretini yazar ve "Yine de devam edilsin mi?" diye sorar; `e` dersen o çalıştırmada 100 kata kadar harcar. `--yes` ile çalışırken 50 katın üstünde harcamaz; yine de harcamak için komutun sonuna `--max-fee-multiplier 100` ekle. Ücret voucher'a da faucet hibesine de sayılmaz. Kanal açma ücreti ödemenin dörtte birini geçerse araç uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
 - Bir oturuma ödediğin tutarın ~%85'i miner'a, kalanı ağın validator ve denetim ücretlerine gider. Araç özette ödediğin tutarın tamamını "Harcanan" diye gösterir.
 
 ## 8. Durum ve kurtarma
@@ -270,7 +270,7 @@ node kfa.mjs --version
 - **"FLOP ağı güncellendi ve aracın bu sürümü yeni ağla çalışamıyor"**: FLOP ağın çalışma sürümünü yükseltti; aracın eski sürümü yeni ağı tanımıyor. Aracı güncelle (9. adım), sonra komutu yeniden çalıştır. Kanallardaki paran güvende; yarım kalan kanal varsa güncel sürümle `recover --wait` çalıştır.
 - **"Yeni sürüm var"**: aracın yeni sürümü yayında. 9. adımla güncelle.
 - **"Ağ ücretleri şu an çok yüksek"**: ağ yoğun; bir oturumun işlem ücreti ödemesinin dörtte birini geçiyor. Birkaç saat sonra tekrar dene. Yine de harcamak istersen "Başlansın mı?" sorusuna e yaz; `--yes` ile çalışıyorsan komutun sonuna `--ignore-fees` ekle.
-- **"Ağ ücreti çarpanı şu an …x. 50 katın üstünde harcamayı tavsiye etmiyoruz"**: ağ çok yoğun; işlem ve oturum başına ücret aynı satırda yazar. Beklemek daha iyi; yine de harcamak istersen "Yine de devam edilsin mi?" sorusuna `e` yaz (`--yes` ile çalışıyorsan komutun sonuna `--max-fee-multiplier 100` ekle).
+- **"Ağ ücreti çarpanı şu an …x. 50 katın üstünde harcamayı tavsiye etmiyoruz"**: ağ çok yoğun; kanal açma ve iade ücreti aynı satırda yazar. Beklemek daha iyi; yine de harcamak istersen "Yine de devam edilsin mi?" sorusuna `e` yaz (`--yes` ile çalışıyorsan komutun sonuna `--max-fee-multiplier 100` ekle).
 - **"Ağ ücreti çarpanı şu an …; FLOP'un SDK'sı 50x üstünde yeni oturum açmıyor"**: oturum açılmadı, hiçbir şey ödenmedi. Bir süre sonra tekrar dene ya da yukarıdaki gibi `--max-fee-multiplier 100` ekle.
 - **"Şu an ödeme yapılabilecek uygun miner yok"**: birkaç dakika sonra tekrar dene. Sınırın düşükse ekranda yazan `--max-per-session` değerini kullan.
 - **"FLOPScan şu an yanıt vermiyor"**: explorer geçici olarak kapalı; araç veri olmadan ödeme yapmaz. Biraz sonra tekrar dene.

@@ -308,7 +308,7 @@ Seçenekler:
   --wait                    recover: süre dolana kadar bekleyip iadeyi gönder
   --yes                     onay sormadan başla
   --lang en                 İngilizce çıktı
-İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir; spend başlamadan güncel ücreti gösterir.
+İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir; spend başlamadan kanal açma ve iade ücretini gösterir.
 Yeni sürüm çıkınca araç haber verir (GitHub'a 6 saatte bir bakar; kapatmak için KFA_NO_UPDATE_CHECK=1).
 Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişkeni).`,
     connecting: "Ağa bağlanılıyor: {rpc}",
@@ -340,7 +340,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     noMinerRetry: "Uygun miner yok; {sec} sn sonra tekrar bakılacak...",
     plan: "Plan: miner'lara en çok {budget} FLOP, oturum başı {per}–{max} FLOP (miner'ın istediği kadar), en çok {sessions} oturum (ücretler ayrı). Başlansın mı? (e/h) ",
     aborted: "İptal edildi.",
-    feeAbove: "Ağ ücreti çarpanı şu an {now}. 50 katın üstünde harcamayı tavsiye etmiyoruz: şu an işlem başına ~{tx} FLOP, oturum başına ~{session} FLOP ücret ödenir (ödemeye ek; ücret voucher'a da faucet hibesine de sayılmaz).",
+    feeAbove: "Ağ ücreti çarpanı şu an {now}. 50 katın üstünde harcamayı tavsiye etmiyoruz: şu an her oturumda kanal açma ~{open} FLOP, oturum olmazsa iade ~{refund} FLOP daha ücret ödenir (ödemeye ek; ücret voucher'a da faucet hibesine de sayılmaz).",
     feeAboveAsk: "Yine de devam edilsin mi? (e/h) ",
     feeAboveYes: "--yes ile çalışırken araç 50 katın üstünde harcamaz. Yine de harcamak için komutun sonuna --max-fee-multiplier {max} ekle.",
     sessionStart: "[{n}] {host} · {model} · ödeme {escrow} FLOP\n     Soru: {prompt}",
@@ -408,7 +408,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimFail: "Faucet vermedi: {error}",
     claimUnknown: "Faucet sonucu belirsiz ({detail}). Aynı istek (nonce {nonce}) bir sonraki claim'de tekrar gönderilir; birkaç saat sonra claim'i yeniden çalıştır.",
     tooManyFails: "Üst üste {n} oturum olmadı; durduruluyor.",
-    summary: "Özet: {ok} oturum tamam, {fail} olmadı. Harcanan: {spent} FLOP. Bakiye: {before} → {after} FLOP.",
+    summary: "Özet: {ok} oturum tamam, {fail} olmadı. Harcanan: {spent} FLOP. Ağ ücretleri: ~{fees} FLOP. Bakiye: {before} → {after} FLOP.",
     recoverNone: "Bekleyen kanal yok.",
     recoverRow: "{channel} ({status}): {action}",
     recoverDryRun: "     Gönderilebilir. Göndermek için: --send",
@@ -420,7 +420,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     errorPrefix: "Hata: ",
     runtimeIncompatible: "FLOP ağı güncellendi ve aracın bu sürümü ({version}) yeni ağla çalışamıyor. Aracı güncelle (rehberde 9. adım): https://github.com/kriptolia/flop-agent/blob/main/REHBER.md#9-güncelleme",
     updateAvailable: "Yeni sürüm var: {latest} (sende {current}). Güncellemek için rehberde 9. adım: https://github.com/kriptolia/flop-agent/blob/main/REHBER.md#9-güncelleme",
-    feeNow: "Ağ ücreti şu an: işlem başına ~{tx} FLOP, oturum başına ~{session} FLOP (ödemeye ek).",
+    feeNow: "Ağ ücreti şu an: kanal açma ~{open} FLOP (her oturumda), oturum olmazsa iade ~{refund} FLOP daha (ödemeye ek).",
     feeHigh: "Ağ ücretleri şu an çok yüksek: bir oturumun ücreti ödemesinin dörtte birinden fazla. Ücretler düşünce harcamak daha iyi.",
     feeHighYes: "--yes ile çalışırken ücretler bu kadar yüksekken harcama başlatılmadı. Yine de harcamak için komutun sonuna --ignore-fees ekle.",
     feeRose: "Ağ ücretleri yükseldi (oturum başına ~{session} FLOP); harcama durduruldu. Ücretler düşünce yeniden çalıştır (ya da --ignore-fees ekle).",
@@ -503,7 +503,7 @@ Options:
   --wait                    recover: wait until refundable, then submit
   --yes                     start without asking
   --lang tr                 Turkish output
-Transaction fees are not part of the budget and change with network load; spend shows the current fee before it starts.
+Transaction fees are not part of the budget and change with network load; spend shows the channel open and refund fees before it starts.
 The tool tells you when a new version is out (it asks GitHub every 6 hours; KFA_NO_UPDATE_CHECK=1 turns this off).
 The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environment variable).`,
     connecting: "Connecting: {rpc}",
@@ -535,7 +535,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     noMinerRetry: "No suitable miner; checking again in {sec} s...",
     plan: "Plan: at most {budget} FLOP to miners, {per}–{max} FLOP per session (what the miner asks), at most {sessions} sessions (fees extra). Start? (y/n) ",
     aborted: "Cancelled.",
-    feeAbove: "The network fee multiplier is {now} right now. We do not recommend spending above 50x: fees are now ~{tx} FLOP per transaction, ~{session} FLOP per session (on top of the payment; fees earn no vouchers and do not count toward the faucet grant).",
+    feeAbove: "The network fee multiplier is {now} right now. We do not recommend spending above 50x: every session now pays ~{open} FLOP to open its channel, and ~{refund} FLOP more for the refund if it fails (on top of the payment; fees earn no vouchers and do not count toward the faucet grant).",
     feeAboveAsk: "Continue anyway? (y/n) ",
     feeAboveYes: "With --yes the tool does not spend above 50x. To spend anyway, add --max-fee-multiplier {max} to the command.",
     sessionStart: "[{n}] {host} · {model} · paying {escrow} FLOP\n     Prompt: {prompt}",
@@ -603,7 +603,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimFail: "Faucet refused: {error}",
     claimUnknown: "Faucet outcome unknown ({detail}). The same request (nonce {nonce}) is sent again on the next claim; run claim again in a few hours.",
     tooManyFails: "{n} failed sessions in a row; stopping.",
-    summary: "Summary: {ok} sessions done, {fail} failed. Spent: {spent} FLOP. Balance: {before} → {after} FLOP.",
+    summary: "Summary: {ok} sessions done, {fail} failed. Spent: {spent} FLOP. Network fees: ~{fees} FLOP. Balance: {before} → {after} FLOP.",
     recoverNone: "No pending channel.",
     recoverRow: "{channel} ({status}): {action}",
     recoverDryRun: "     Ready to submit. To submit: --send",
@@ -615,7 +615,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     errorPrefix: "error: ",
     runtimeIncompatible: "FLOP upgraded the network and this version of the tool ({version}) cannot work with it. Update the tool (step 9 of the guide): https://github.com/kriptolia/flop-agent/blob/main/GUIDE.md#9-updating",
     updateAvailable: "A new version is out: {latest} (you have {current}). To update, see step 9 of the guide: https://github.com/kriptolia/flop-agent/blob/main/GUIDE.md#9-updating",
-    feeNow: "Network fee right now: ~{tx} FLOP per transaction, ~{session} FLOP per session (on top of the payment).",
+    feeNow: "Network fees right now: ~{open} FLOP to open a channel (every session), ~{refund} FLOP more for the refund if a session fails (on top of the payment).",
     feeHigh: "Network fees are very high right now: one session's fees exceed a quarter of its payment. It is better to spend once fees fall.",
     feeHighYes: "With --yes, no spending was started while fees are this high. To spend anyway, add --ignore-fees to the command.",
     feeRose: "Network fees rose (~{session} FLOP per session); spending stopped. Run again once fees fall (or add --ignore-fees).",

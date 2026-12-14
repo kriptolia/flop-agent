@@ -955,10 +955,10 @@ const feeProbe = (fees) => ({ system: { remark: () => ({ paymentInfo: async () =
 
 test("spend: shows the network fee; high fees stop an unattended run, --ignore-fees goes ahead, rising fees stop the next session", async () => {
   const high = world();
-  high.api.tx = feeProbe([parseFlop("0.5")]);
+  high.api.tx = feeProbe([parseFlop("0.02")]);
   const a = await run(high, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.1", "--sessions", "2"]);
   assert.equal(a.code, 0, a.out);
-  assert.match(a.out, /Ağ ücreti şu an: işlem başına ~0\.5000 FLOP, oturum başına ~1\.0000 FLOP/);
+  assert.match(a.out, /Ağ ücreti şu an: kanal açma ~0\.1000 FLOP \(her oturumda\), oturum olmazsa iade ~0\.1600 FLOP daha \(ödemeye ek\)/);
   assert.match(a.out, /Ağ ücretleri şu an çok yüksek/);
   assert.match(a.out, /--ignore-fees ekle/);
   assert.equal(high.calls.filter((c) => c[0] === "session").length, 0, "nothing is opened while fees are this high");
@@ -972,14 +972,15 @@ test("spend: shows the network fee; high fees stop an unattended run, --ignore-f
   rising.api.tx = feeProbe([parseFlop("0.001"), parseFlop("0.4")]);
   const c = await run(rising, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.2", "--sessions", "3"]);
   assert.equal(c.code, 0, c.out);
-  assert.match(c.out, /oturum başına ~0\.0020 FLOP/);
-  assert.match(c.out, /Ağ ücretleri yükseldi \(oturum başına ~0\.8000 FLOP\); harcama durduruldu/);
+  assert.match(c.out, /kanal açma ~0\.0050 FLOP/);
+  assert.match(c.out, /Ağ ücretleri yükseldi \(oturum başına ~2\.0000 FLOP\); harcama durduruldu/);
   assert.equal(rising.calls.filter((x) => x[0] === "session").length, 1, c.out);
 
   const low = world();
   low.api.tx = feeProbe([parseFlop("0.001")]);
   const d = await run(low, ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.1", "--sessions", "2", "--lang", "en"]);
-  assert.match(d.out, /Network fee right now: ~0\.0010 FLOP per transaction, ~0\.0020 FLOP per session/);
+  assert.match(d.out, /Network fees right now: ~0\.0050 FLOP to open a channel \(every session\), ~0\.0080 FLOP more for the refund if a session fails/);
+  assert.match(d.out, /Network fees: ~0\.0168 FLOP\./, "two opens at the world's 0.0084 FLOP each");
   assert.doesNotMatch(d.out, /very high/);
   assert.equal(low.calls.filter((x) => x[0] === "session").length, 2, d.out);
 });
@@ -1010,8 +1011,10 @@ const X = (n) => BigInt(Math.round(n * 10)) * 10n ** 17n;
 
 test("spend above 50x: an attended run warns with the fee and asks; yes lifts the ceiling to 100x, no stops", async () => {
   const w = world({ sessions: ["success"] });
+  w.chain.balance = parseFlop("10");
   w.api.query.transactionPayment = multiplierProbe([X(96.5)]);
-  w.api.tx = feeProbe([parseFlop("0.22")]);
+  const priced = (fee) => () => ({ paymentInfo: async () => ({ partialFee: parseFlop(fee) }) });
+  w.api.tx = { computeChannel: { forceOpen: priced("0.73"), timeout: priced("1.35") }, system: { remark: priced("0.15") } };
   const asked = [];
   w.deps.confirm = async (question) => {
     asked.push(question);
@@ -1019,7 +1022,9 @@ test("spend above 50x: an attended run warns with the fee and asks; yes lifts th
   };
   const yes = await run(w, ["spend", "--keystore", keystore, "--no-github", "--sessions", "1", "--per-session", "1", "--max-per-session", "1.1", "--budget", "1"]);
   assert.equal(yes.code, 0, yes.out);
-  assert.match(yes.out, /Ağ ücreti çarpanı şu an 96\.5x\. 50 katın üstünde harcamayı tavsiye etmiyoruz: şu an işlem başına ~0\.2200 FLOP, oturum başına ~0\.4400 FLOP ücret ödenir/);
+  assert.match(yes.out, /Ağ ücreti şu an: kanal açma ~0\.7300 FLOP \(her oturumda\), oturum olmazsa iade ~1\.3500 FLOP daha/, "priced on the real calls, not the remark");
+  assert.match(yes.out, /Ağ ücreti çarpanı şu an 96\.5x\. 50 katın üstünde harcamayı tavsiye etmiyoruz: şu an her oturumda kanal açma ~0\.7300 FLOP, oturum olmazsa iade ~1\.3500 FLOP daha ücret ödenir/);
+  assert.match(yes.out, /Özet: 1 oturum tamam, 0 olmadı\. Harcanan: \d+\.\d+ FLOP\. Ağ ücretleri: ~0\.0084 FLOP\./);
   assert.deepEqual(asked.map((q) => q.split(" (")[0].slice(0, 30)), ["Yine de devam edilsin mi?", "Plan: miner'lara en çok 1.0000"]);
   assert.doesNotMatch(yes.out, /Ağ ücretleri şu an çok yüksek/, "one warning, not two");
   assert.deepEqual(w.calls.filter((c) => c[0] === "session").map((c) => c[4]), [100n * 10n ** 18n]);
@@ -1036,6 +1041,7 @@ test("spend above 50x: an attended run warns with the fee and asks; yes lifts th
 
 test("spend above 50x: an unattended run does not go on unless the user set the ceiling; a rise during a run stops it", async () => {
   const w = world({ sessions: ["success", "success"] });
+  w.chain.balance = parseFlop("10");
   w.api.query.transactionPayment = multiplierProbe([X(72)]);
   w.api.tx = feeProbe([parseFlop("0.17")]);
   const stopped = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);

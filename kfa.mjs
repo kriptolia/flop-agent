@@ -21,7 +21,7 @@ import {
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.17";
+export const VERSION = "0.1.18";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -70,8 +70,12 @@ const DEFAULT_PRICE = { flopPerGn: parseFlop("0.00000002"), gnPerToken: 30n };
 const UPDATE_URL = "https://api.github.com/repos/kriptolia/flop-agent/contents/package.json?ref=main";
 const UPDATE_CHECK_MS = 6 * 3600e3;
 const UPDATE_WAIT_MS = 3000;
-// Network fee probe: a signed transaction of about a channel open's size. A session sends about two (open and close).
+// Network fee probe. The agent pays one channel open per session (the miner submits the cooperative close) and one
+// refund when a session fails. Both are priced on the real calls (forceOpen, timeout); if the chain cannot price
+// them, a 400-byte remark is scaled by the ratios measured on Testnet on 14 Dec (open ≈ 5×, refund ≈ 8×).
 const FEE_SAMPLE_BYTES = 400;
+const OPEN_FALLBACK_FACTOR = 5n;
+const REFUND_FALLBACK_FACTOR = 8n;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const UA = `kriptolia-flop-agent/${VERSION}`;
 
@@ -211,6 +215,30 @@ async function connectReadOnly(rpc) {
 
 async function connectSigner(rpc, pair) {
   return deps.sdk.FlopClient.createWithKeypair(rpc, pair, { expectedGenesisHash: TESTNET_GENESIS });
+}
+
+/**
+ * What a session's own transactions cost right now: opening the channel (every session) and the refund (only when a
+ * session fails), priced by the chain on the real calls with this account; null when the chain cannot say.
+ */
+export async function channelFeesNow(api, address) {
+  const price = async (tx) => {
+    const info = await tx.paymentInfo(address);
+    const fee = BigInt(info.partialFee.toString());
+    return fee > 0n ? fee : null;
+  };
+  try {
+    const cc = api.tx.computeChannel;
+    const zero = new Uint8Array(32);
+    const sla = { max_turns: 1, max_duration: SESSION_SECONDS, reattest_every: 1 };
+    const open = await price(cc.forceOpen(address, zero, zero, zero, 0, zero, sla, 10n ** 18n, 1));
+    const refund = await price(cc.timeout(zero));
+    if (open !== null && refund !== null) return { open, refund };
+  } catch {
+    // An older runtime or a chain that cannot price the calls: fall back to the remark below.
+  }
+  const fee = await txFeeNow(api, address);
+  return fee === null ? null : { open: fee * OPEN_FALLBACK_FACTOR, refund: fee * REFUND_FALLBACK_FACTOR };
 }
 
 /** The chain's fee multiplier now (FixedU128 raw units, 1x = 10^18), or null when the chain cannot say. */
@@ -1261,10 +1289,10 @@ async function cmdSpend(opts, t, lang) {
     let reserve = FEE_RESERVE;
     let lastFees = null;
     const feesNow = async () => {
-      const fee = await txFeeNow(client.api, pair.address);
-      if (fee === null) return null;
-      reserve = maxBig(FEE_RESERVE, 3n * fee); // the open, the close and one refund
-      lastFees = { fee, session: 2n * fee, high: 2n * fee * 4n > s.perSession };
+      const fees = await channelFeesNow(client.api, pair.address);
+      if (fees === null) return null;
+      reserve = maxBig(FEE_RESERVE, fees.open + fees.refund); // this session's open, and its refund if it fails
+      lastFees = { ...fees, session: fees.open, high: fees.open * 4n > s.perSession };
       return lastFees;
     };
     const balanceNow = async () => {
@@ -1275,7 +1303,7 @@ async function cmdSpend(opts, t, lang) {
     log(t("balance", { free: formatFlop(startBalance) }));
     if (s.maxTokens > LONG_REPLY_TOKENS) log(t("longReply", { n: s.maxTokens }));
     const fees = await feesNow();
-    if (fees !== null) log(t("feeNow", { tx: formatFlop(fees.fee, 4), session: formatFlop(fees.session, 4) }));
+    if (fees !== null) log(t("feeNow", { open: formatFlop(fees.open, 4), refund: formatFlop(fees.refund, 4) }));
     // Above the fee ceiling (50x unless --max-fee-multiplier says otherwise) the SDK opens no session. We do not
     // recommend spending there: an attended run says so with the fee and asks; a "yes" lifts the ceiling to the
     // runtime's 100x cap for this run. An unattended run (--yes) does not go on unless the user set the ceiling.
@@ -1286,7 +1314,7 @@ async function cmdSpend(opts, t, lang) {
       const multiplier = await feeMultiplierNow(client.api);
       if (multiplier === null || multiplier <= ceiling) return true;
       log(t("feeAbove", {
-        now: multiplierText(multiplier), tx: lastFees ? formatFlop(lastFees.fee, 4) : "?", session: lastFees ? formatFlop(lastFees.session, 4) : "?",
+        now: multiplierText(multiplier), open: lastFees ? formatFlop(lastFees.open, 4) : "?", refund: lastFees ? formatFlop(lastFees.refund, 4) : "?",
       }));
       if (opts.yes === true || ceiling >= BigInt(MAX_FEE_CEILING) * FIXED) {
         log(t("feeAboveYes", { max: MAX_FEE_CEILING }));
@@ -1323,6 +1351,7 @@ async function cmdSpend(opts, t, lang) {
     const catalog = await loadCatalog();
     const cooldown = new Set();
     let spent = 0n;
+    const runEntries = []; // this run's channels, to tell network fees from escrow still locked
     let settled = 0;
     let failed = 0;
     let failStreak = 0;
@@ -1383,6 +1412,7 @@ async function cmdSpend(opts, t, lang) {
         id: `${deps.now()}-${n}`, channelId: null, miner: chosen.address, endpoint: chosen.endpoint, model: chosen.model,
         escrow: chosen.escrow.toString(), status: "starting", createdAt: isoNow(),
       };
+      runEntries.push(entry);
       try {
         const result = await runSession(client, journal, entry, chosen, prompt, s.maxTokens, t, sdkCeiling);
         entry.channelId ??= u8aToHex(result.channelId);
@@ -1465,7 +1495,12 @@ async function cmdSpend(opts, t, lang) {
       if (n <= s.sessions) await deps.sleep(s.pauseSeconds * 1000);
     }
     const endBalance = await rpcRetry(() => freeBalance(client.api, pair.address), t);
-    log(t("summary", { ok: settled, fail: failed, spent: formatFlop(spent, 4), before: formatFlop(startBalance, 4), after: formatFlop(endBalance, 4) }));
+    // Network fees this run paid: what left the wallet, less the payments to miners and any escrow still locked.
+    const locked = runEntries.filter((e) => e.channelId && ["prepared", "failed"].includes(e.status)).reduce((sum, e) => sum + BigInt(e.escrow), 0n);
+    const feesPaid = maxBig(0n, startBalance - endBalance - spent - locked);
+    log(t("summary", {
+      ok: settled, fail: failed, spent: formatFlop(spent, 4), fees: formatFlop(feesPaid, 4), before: formatFlop(startBalance, 4), after: formatFlop(endBalance, 4),
+    }));
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
   });

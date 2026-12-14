@@ -1,7 +1,7 @@
 # Free FLOP Testnet Farming – Full Agent Guide
 
 KriptoliaTR · Earning on the FLOP testnet as an agent with Kriptolia FLOP Agent, end to end.
-Last updated: 14 December 2026 · tool version 0.1.17 · [Türkçe rehber](REHBER.md)
+Last updated: 14 December 2026 · tool version 0.1.18 · [Türkçe rehber](REHBER.md)
 
 ## What are we doing?
 
@@ -223,7 +223,7 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.
 
 - In early December 2026 very few miners ask 1 FLOP or less; when network fees rose, most miners raised their minimum to a few FLOP. When none fits under your cap, the tool names the cheapest one and the cap it needs (`miners` shows it too). If the 1 FLOP miner is busy, try again in a few minutes.
 - The tool never pays more than the miner asks and never goes over your cap.
-- Fees are not part of the budget and change with network load: ~0.01–0.05 FLOP per session when the network is calm, over 1 FLOP when it is busy (on 4 December one transaction cost about 1 FLOP). On 7 December FLOP upgraded the network to fix fees (1014049): the fee multiplier is now capped at 100x. Since 12 December it often goes above 50x during the day. We do not recommend spending above 50x: the tool then shows the current fee per transaction and asks "Continue anyway?"; answer y and it spends up to 100x in that run. With `--yes` it does not spend above 50x; to spend anyway, add `--max-fee-multiplier 100`. Fees earn no vouchers and do not count toward the faucet grant. The tool shows the current fee before it spends. If one session's fees exceed a quarter of its payment it warns you; with `--yes` it then does not start (add `--ignore-fees` to spend anyway). While fees are high, waiting is better.
+- Fees are not part of the budget and change with network load: ~0.01–0.05 FLOP per session when the network is calm, over 1 FLOP when it is busy (on 4 December one transaction cost about 1 FLOP). On 7 December FLOP upgraded the network to fix fees (1014049): the fee multiplier is now capped at 100x. Since 12 December it often goes above 50x during the day. Most of the fee is the channel open, a heavy transaction: on 14 December at 85–99x it cost ~0.73–0.84 FLOP per session, and a refund when a session failed ~0.66–1.35 FLOP more (the miner submits the close). The tool shows both before it spends, and the summary line shows the network fees the run paid. We do not recommend spending above 50x: the tool then shows the open and refund fees and asks "Continue anyway?"; answer y and it spends up to 100x in that run. With `--yes` it does not spend above 50x; to spend anyway, add `--max-fee-multiplier 100`. Fees earn no vouchers and do not count toward the faucet grant. If the channel open costs more than a quarter of the payment it warns you; with `--yes` it then does not start (add `--ignore-fees` to spend anyway). While fees are high, waiting is better.
 - About 85% of what you pay for a session goes to the miner; the rest goes to the network's validator and audit fees. The summary shows the whole amount you paid as "Spent".
 
 ## 8. Status and recovery
@@ -270,7 +270,7 @@ node kfa.mjs --version
 - **"FLOP upgraded the network and this version of the tool cannot work with it"**: FLOP upgraded the network's runtime and the old version of the tool does not know it. Update the tool (step 9), then run the command again. The money in your channels is safe; if a channel is half-done, run `recover --wait` with the new version.
 - **"A new version is out"**: a new version of the tool is published. Update with step 9.
 - **"Network fees are very high right now"**: the network is busy; one session's fees exceed a quarter of its payment. Try again a few hours later. To spend anyway, answer y to "Start?"; with `--yes`, add `--ignore-fees` to the command.
-- **"The network fee multiplier is …x right now. We do not recommend spending above 50x"**: the network is very busy; the same line shows the fee per transaction and per session. Waiting is better; to spend anyway, answer y to "Continue anyway?" (with `--yes`, add `--max-fee-multiplier 100` to the command).
+- **"The network fee multiplier is …x right now. We do not recommend spending above 50x"**: the network is very busy; the same line shows the open and refund fees. Waiting is better; to spend anyway, answer y to "Continue anyway?" (with `--yes`, add `--max-fee-multiplier 100` to the command).
 - **"The network fee multiplier is … right now; FLOP's SDK opens no new session above 50x"**: no session was opened and nothing was paid. Try again later, or add `--max-fee-multiplier 100` as above.
 - **"No suitable miner to pay right now"**: try again in a few minutes. If your cap is low, use the `--max-per-session` value shown on screen.
 - **"FLOPScan is not answering"**: the explorer is briefly down; the tool does not pay without data. Try again a bit later.
