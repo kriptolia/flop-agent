@@ -1,12 +1,12 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 14 Aralık 2026 · araç sürümü 0.1.18 · [English guide](GUIDE.md)
+Son güncelleme: 16 Aralık 2026 · araç sürümü 0.1.19 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
 - FLOP testnet'inde 30 Kasım 2026'dan (blok 448.897) beri yapılan iş, genesis airdrop'a sayılıyor. Agent'lar için sayılan, inference için miner'lara ödedikleri FLOP.
-- FLOP'u faucet ücretsiz veriyor: ilk talepte 1 FLOP, onunla bir oturum yaparsın. Sonraki her talepte son hibeden beri bağımsız miner'lara ödediğinin 2 katı gelir, en az 10 FLOP (cüzdan başına 24 saatte en çok 1000 FLOP). Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşince 24 saat beklemeden yeniden talep edebilirsin.
+- FLOP'u faucet ücretsiz veriyor: ilk talepte 1 FLOP, onunla (ağ ücreti düşükken) bir oturum yaparsın. Sonraki her talepte son hibeden beri bağımsız miner'lara ödediğinin 2 katı gelir, en az 10 FLOP (cüzdan başına 24 saatte en çok 1000 FLOP). Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşince 24 saat beklemeden yeniden talep edebilirsin.
 - Kriptolia FLOP Agent bu harcamayı senin yerine yapar:
   - En boştaki çalışan miner'ı kendisi bulur (FLOPScan'deki son ödemeler ve iadeler, kuyruk, miner'ın imzalı kanıtı, zincirdeki kapasite).
   - Miner'ın istediği tutarı öder; yanıt doğrulanınca ödeme kesinleşir.
@@ -24,7 +24,7 @@ Mac (Terminal):
 cd ~/Downloads/flop-agent-main
 npm install
 node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 1 --sessions 1
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
 ```
 
 Windows: zip'i açtıktan sonra `kfa.mjs` dosyasının olduğu klasörü aç (Windows klasörü iç içe açar, genelde `flop-agent-main\flop-agent-main`). Pencerenin üstündeki adres çubuğuna tıkla, `cmd` yaz, Enter'a bas. Açılan Komut İstemi'nde:
@@ -32,10 +32,10 @@ Windows: zip'i açtıktan sonra `kfa.mjs` dosyasının olduğu klasörü aç (Wi
 ```
 npm install
 node kfa.mjs claim --keystore %USERPROFILE%\Downloads\flop-wallet-XXXX.json
-node kfa.mjs spend --keystore %USERPROFILE%\Downloads\flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 1 --sessions 1
+node kfa.mjs spend --keystore %USERPROFILE%\Downloads\flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
 ```
 
-`flop-wallet-XXXX.json` yerine kendi dosyanın adını yaz. Bu ilk tur; ödeme kesinleşince 6. adımla yeniden FLOP alıp devam edersin. Ayrıntılar aşağıda.
+`flop-wallet-XXXX.json` yerine kendi dosyanın adını yaz. Bu ilk tur: 1 FLOP'luk ilk hibeyle 0,6 FLOP'luk bir oturum. Ağ ücreti yüksekken 1 FLOP buna yetmez; araç "Bakiye yetersiz" der ve hiçbir şey harcamaz (5. adım). Ödeme kesinleşince 6. adımla yeniden FLOP alıp devam edersin. Ayrıntılar aşağıda.
 
 ## 0. Gerekenler (10 dakika)
 
@@ -127,17 +127,18 @@ node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json --retry-minutes 
 ## 4. Miner'lara bak (isteğe bağlı, para harcamaz)
 
 ```
-node kfa.mjs miners --max-per-session 1
+node kfa.mjs miners --max-per-session 6
 ```
 
-1–2 dakika sürer. Oturum başına en çok 1 FLOP isteyen, çalıştığı kanıtlanmış miner'ları sıralar; elenenleri nedenlerine göre sayar. Elenenleri tek tek görmek istersen komutun sonuna `--all` ekle.
+1–2 dakika sürer. Oturum başına en çok 6 FLOP isteyen, çalıştığı kanıtlanmış miner'ları sıralar; elenenleri nedenlerine göre sayar. Elenenleri tek tek görmek istersen komutun sonuna `--all` ekle.
 
 ## 5. Harca: ilk oturum
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 1 --sessions 1
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
 ```
 
+- Neden 0,6 FLOP? Faucet bir sonraki hibe için önceki hibeden sonra en az 0,5 FLOP'luk kesinleşmiş ödeme ister (miner'a geçen kısmı 0,425 FLOP); 0,6 küçük bir pay bırakır. 1 FLOP'luk ilk hibeden kanal açma ücreti ve oturum olmazsa iade payı da ayrılır, bu yüzden ilk oturum yalnız ağ ücreti düşükken açılır (araç "Ağ ücreti şu an" satırında gösterir; kanal açma ~0,15 FLOP'un altındayken). Ücret yüksekse araç "Bakiye yetersiz … gerekir" der ve hiçbir şey harcamaz; birkaç saat sonra tekrar dene. 0,6 FLOP'a razı miner yoksa araç en ucuzunu yazar; o tutar bakiyeni aşıyorsa beklemek gerekir. 16 Aralık'ta ücret çarpanı ~100 kat ve en ucuz miner ~1,2 FLOP istiyordu: yeni cüzdanlar için şimdilik bekleme dönemi.
 - Önce parolanı, sonra planı gösterip "Başlansın mı? (e/h)" diye sorar. `e` yaz, Enter.
 - Araç miner'ı seçer, kanalı açar, kısa bir soru sorar ve yanıtı doğrular. Başarılı bir oturum 2–10 dakika sürer; dakikada bir durum satırı yazar.
 - Sonunda "Tamam ✓ ödeme kesinleşti" ve bir özet görürsün.
@@ -145,12 +146,14 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.
 
 ## 6. Harcadıkça yeniden al
 
-İlk oturumun ödemesi kesinleşince (en az 0,425 FLOP) yeniden talep edebilirsin; 24 saat beklemen gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP: 8 FLOP harcadıysan 16 FLOP gelir. Terminali aracın klasöründe aç (Mac: `cd ~/Downloads/flop-agent-main`; Windows: `kfa.mjs` dosyasının olduğu klasörde adres çubuğuna `cmd`), sonra:
+İlk oturumun ödemesi kesinleşince (miner'a en az 0,425 FLOP, yani en az 0,5 FLOP'luk bir oturum) yeniden talep edebilirsin; 24 saat beklemen gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP: 8 FLOP harcadıysan 16 FLOP gelir. Terminali aracın klasöründe aç (Mac: `cd ~/Downloads/flop-agent-main`; Windows: `kfa.mjs` dosyasının olduğu klasörde adres çubuğuna `cmd`), sonra:
 
 ```
 node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 9 --sessions 9
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 3 --max-per-session 6 --budget 6 --sessions 2 --max-tokens 1024
 ```
+
+10 FLOP'luk hibeyle bu komut 3–6 FLOP'luk bir ya da iki oturum açar; bakiyenin ~4 FLOP'u ağ ücretleri ve olası bir iade için kalır. Bakiye büyüdükçe `--budget`'ı bakiyenin ~üçte ikisi yap (7. adımdaki örnekler).
 
 Rutin: `claim`, sonra `spend`, sonra yine `claim`. Cüzdan başına 24 saatte en çok 1000 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe alınır.
 
@@ -165,11 +168,11 @@ Komutlardaki sayılar bizim önerimiz; hepsini değiştirebilirsin.
 
 ### Bir sayıyı değiştirmek, adım adım
 
-Her seçenek iki parçadır: önce adı (iki tireyle başlar), bir boşluk, sonra değeri. Örnek: `--max-per-session 1` → adı `--max-per-session`, değeri `1`.
+Her seçenek iki parçadır: önce adı (iki tireyle başlar), bir boşluk, sonra değeri. Örnek: `--max-per-session 6` → adı `--max-per-session`, değeri `6`.
 
 1. Komutu bu sayfadan kopyala ve bir not uygulamasına yapıştır (Mac: Notlar, Windows: Not Defteri).
-2. Değiştirmek istediğin seçeneği bul ve **yalnız değerini** değiştir. Örnek: oturum başına en çok 3 FLOP ödemek için `--max-per-session 1` yazan yeri `--max-per-session 3` yap.
-3. Değeri düz sayı olarak yaz: `3`, `3.0` ve `3,0` aynıdır. Ondalık için nokta ya da virgül kullanabilirsin (`0.9` = `0,9`). Sayının yanına "FLOP" yazma.
+2. Değiştirmek istediğin seçeneği bul ve **yalnız değerini** değiştir. Örnek: oturum başına en çok 8 FLOP ödemek için `--max-per-session 6` yazan yeri `--max-per-session 8` yap.
+3. Değeri düz sayı olarak yaz: `3`, `3.0` ve `3,0` aynıdır. Ondalık için nokta ya da virgül kullanabilirsin (`0.6` = `0,6`). Sayının yanına "FLOP" yazma.
 4. Adı değiştirme ve adla değer arasındaki boşluğu silme. Seçeneklerin sırası önemli değil.
 5. Düzenlediğin komutun tamamını kopyala, terminale yapıştır, Enter'a bas.
 
@@ -181,49 +184,51 @@ Bir şeyi yanlış yazarsan araç hiç para harcamadan durur ve neyin yanlış o
 
 | Seçenek | Ne yapar | Önerimiz |
 |---|---|---|
-| `--per-session` | Oturum başına ödemek istediğin en az tutar | 0.9 |
-| `--max-per-session` | Oturum başına en çok; daha fazlasını isteyen miner atlanır | 1 |
-| `--budget` | Bu çalıştırmada miner'lara ödenecek toplam | bakiyenden ~0.5 az |
-| `--sessions` | En çok kaç oturum açılacağı | 5–10 |
+| `--per-session` | Oturum başına ödemek istediğin en az tutar | 3 (ilk oturumda 0.6) |
+| `--max-per-session` | Oturum başına en çok; daha fazlasını isteyen miner atlanır (en az `--per-session` kadar) | 6 |
+| `--budget` | Bu çalıştırmada miner'lara ödenecek toplam | bakiyenin ~üçte ikisi |
+| `--sessions` | En çok kaç oturum açılacağı | bütçeye göre (ör. 2–5) |
+| `--max-tokens` | Yanıt uzunluğu (token); uzun yanıt, oturumda daha çok gerçek iş demek | 1024 |
 | `--model` | Yalnız bu modeli sunan miner'lar (ör. `qwen/qwen3-8b`) | yazma |
 | `--claim` | Bakiye azalınca faucet'ten kendisi ister (değer almaz) | isteğe bağlı |
 | `--yes` | "Başlansın mı?" diye sormadan başlar (değer almaz) | isteğe bağlı |
 | `--ignore-fees` | Ağ ücretleri yüksekken de harcar (değer almaz) | kullanma |
 | `--lang en` | İngilizce çıktı | — |
 
-Nasıl birlikte çalışırlar: Araç her miner'ın istediği tutarı öğrenir. İstenen tutar `--per-session`'dan azsa yine `--per-session` kadar öder; fazlaysa `--max-per-session`'a kadar öder; daha fazlasını isteyen miner'ı atlar. `--budget` dolunca ya da `--sessions` sayısına ulaşınca durur.
+Nasıl birlikte çalışırlar: Araç her miner'ın istediği tutarı öğrenir. İstenen tutar `--per-session`'dan azsa yine `--per-session` kadar öder; fazlaysa `--max-per-session`'a kadar öder; daha fazlasını isteyen miner'ı atlar. `--max-per-session` yazmazsan ya da `--per-session`'dan küçük yazarsan sınır `--per-session` olur (`--per-session 3` tek başına 3 FLOP'luk oturum demek). `--budget` dolunca ya da `--sessions` sayısına ulaşınca durur.
 
 ### Hazır örnekler
 
 Dosya adını kendi dosyanla değiştirip olduğu gibi kullan (Windows'ta yol `%USERPROFILE%\Downloads\flop-wallet-XXXX.json`).
 
-Önerilen: oturum başına ~1 FLOP, toplam 9 FLOP:
+Yeni cüzdan, ilk oturum (1 FLOP'luk ilk hibe; ağ ücreti düşükken, 5. adım):
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 9 --sessions 9
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
 ```
 
-Oturum başına 3 FLOP'a kadar (daha çok miner uygun, daha az oturum):
+Önerilen, ~10 FLOP bakiye: 3–6 FLOP'luk oturumlar, toplam 6 FLOP:
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 3 --budget 9 --sessions 3
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 3 --max-per-session 6 --budget 6 --sessions 2 --max-tokens 1024
 ```
 
-Toplam 5 FLOP, en çok 5 oturum:
+~35 FLOP bakiye: 6 FLOP'luk dört oturum, toplam 24 FLOP (100 katta ağ ücretleri ~3,4 FLOP):
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 5 --sessions 5
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 6 --budget 24 --sessions 4 --max-tokens 1024
 ```
 
-Yalnız Qwen3-8B miner'ları, sormadan başla, bakiye azalınca faucet'ten iste:
+Sormadan başla ve ücret 50 katın üstündeyken de harca (ücreti bilerek kabul ediyorsan):
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.9 --max-per-session 1 --budget 9 --sessions 9 --model qwen/qwen3-8b --yes --claim
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 3 --max-per-session 6 --budget 6 --sessions 2 --max-tokens 1024 --yes --max-fee-multiplier 100
 ```
 
-- Aralık 2026 başında 1 FLOP ve altında isteyen miner çok az; ağ ücretleri yükselince miner'ların çoğu en düşük tutarı birkaç FLOP'a çıkardı. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir). 1 FLOP'luk miner meşgulse birkaç dakika sonra tekrar dene.
-- Araç miner'ın istediğinden fazlasını ödemez ve senin sınırını aşmaz.
-- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat. 12 Aralık'tan beri çarpan gün içinde sık sık 50 katı geçiyor. Ücretin büyük kısmı kanal açma işleminden gelir; bu işlem ağırdır: 14 Aralık'ta 85–99 katta her oturumda ~0,73–0,84 FLOP tuttu, oturum olmazsa iade işlemi ~0,66–1,35 FLOP daha (kapanışı miner gönderir). Araç harcamaya başlamadan bu iki ücreti yazar, özet satırında da o çalıştırmada ödenen ağ ücretini gösterir. 50 katın üstünde harcamayı tavsiye etmiyoruz: araç o zaman kanal açma ve iade ücretini yazar ve "Yine de devam edilsin mi?" diye sorar; `e` dersen o çalıştırmada 100 kata kadar harcar. `--yes` ile çalışırken 50 katın üstünde harcamaz; yine de harcamak için komutun sonuna `--max-fee-multiplier 100` ekle. Ücret voucher'a da faucet hibesine de sayılmaz. Kanal açma ücreti ödemenin dörtte birini geçerse araç uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
+- Neden 3–6 FLOP? Ağ ücretinin büyüğü kanal açma işlemidir ve her oturumda aynıdır, ödediğin tutardan bağımsız (16 Aralık'ta ~100 katta ~0,85 FLOP). Faucet hibesi (2 kat) ödediğin toplamdan hesaplanır, oturum sayısından değil; zincirdeki voucher da şu an ödediğin tutar kadar. Aynı 24 FLOP'u 8 × 3 ile harcarsan ~6,8, 4 × 6 ile ~3,4 FLOP ücret ödersin. 16 Aralık'ta miner'ların çoğu oturum başına 2,5–5,5 FLOP istiyordu, en ucuzu ~1,2.
+- `--max-tokens 1024`: yanıt uzun olur, oturum daha çok gerçek iş yapar. SDK miner'ın yanıtını ~4 dakika bekler; 4096'nın üstü yavaş miner'larda zaman aşımına düşebilir.
+- Araç senin sınırını aşmaz; miner daha azını isterse yine `--per-session` kadar öder. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir).
+- İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat. 12 Aralık'tan beri çarpan gün içinde sık sık 50 katı geçiyor; 14–16 Aralık'ta çoğunlukla 95–100 kattaydı. Ücretin büyük kısmı kanal açma işleminden gelir; bu işlem ağırdır: 14 Aralık'ta 85–99 katta her oturumda ~0,73–0,84 FLOP tuttu, oturum olmazsa iade işlemi ~0,66–1,35 FLOP daha (kapanışı miner gönderir). Araç harcamaya başlamadan bu iki ücreti yazar, özet satırında da o çalıştırmada ödenen ağ ücretini gösterir. 50 katın üstünde harcamayı tavsiye etmiyoruz: araç o zaman kanal açma ve iade ücretini yazar ve "Yine de devam edilsin mi?" diye sorar; `e` dersen o çalıştırmada 100 kata kadar harcar. `--yes` ile çalışırken 50 katın üstünde harcamaz; yine de harcamak için komutun sonuna `--max-fee-multiplier 100` ekle. Ücret voucher'a da faucet hibesine de sayılmaz. Kanal açma ücreti ödemenin dörtte birini geçerse araç uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
 - Bir oturuma ödediğin tutarın ~%85'i miner'a, kalanı ağın validator ve denetim ücretlerine gider. Araç özette ödediğin tutarın tamamını "Harcanan" diye gösterir.
 
 ## 8. Durum ve kurtarma
@@ -241,6 +246,8 @@ Araç her kanalı açmadan önce bilgisayarındaki bir kayıt defterine yazar (`
 ## 9. Güncelleme
 
 Yeni sürüm çıkınca araç komutun sonunda "Yeni sürüm var" diye yazar. FLOP ağı güncellenip aracın eski sürümü çalışamazsa da "FLOP ağı güncellendi … Aracı güncelle" der. İkisinde de:
+
+Aralık 2026: FLOP ağın yeni sürümüne (runtime 1014057) geçmeye hazırlanıyor. 0.1.18 ve öncesi geçişte durur; 0.1.19 hem bugünkü hem yeni ağla çalışır. Geçişten önce güncelle.
 
 Mac (Terminal), tek komut:
 
@@ -286,11 +293,15 @@ node kfa.mjs --version
 - **"Faucet'in kapasitesi dolu" / "Faucet meşgul"**: faucet yoğun saatlerde bu cevabı sık veriyor; hiçbir şey ödenmemiştir. Kapasite doluysa araç aynı talebi yeniden gönderir, faucet'in kuyruğu doluysa yeni bir talep numarasıyla dener (FLOP'un tarifi). Daha uzun denemesi için komutun sonuna `--retry-minutes 180` ekle (3. adım; geceye bırakacaksan 600). Olmazsa birkaç saat sonra tekrar dene. Önceki hibenin tamamını harcaman gerekmiyor; bir ücretli oturum yeterli.
 - **"Talep faucet'in sırasında"**: faucet talebini aldı ve sıraya koydu; hibe sırası gelince cüzdana gönderilir. Araç birkaç dakika bekler; o arada gelmezse birkaç dakika sonra `claim`'i yeniden çalıştır: araç aynı talebi sorar ve sonucu gösterir. Çift hibe olmaz.
 - **"Faucet sonucu belirsiz"**: talebin kayıtlı kalır ve bir sonraki `claim`'de aynen gönderilir; çift hibe olmaz.
+- **"Faucet'in kasası şu an boş"**: FLOP'un faucet'i dağıtacak bakiyesini bitirdi (HTTP 503); senin cüzdanınla ilgisi yok, günlük sınır da değil. FLOP operatörü doldurunca yeniden hibe veriyor. Talebin saklanır; komutun sonuna `--retry-minutes 720` eklersen araç faucet'in istediği gibi 10 dakikada bir aynı talebi gönderir, çift hibe olmaz. Mac açık ve şarjda kalsın.
+- **"Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı"**: aynı internet bağlantısından 24 saatte en çok 3 hibe alınır (aynı bağlantıdaki tüm cüzdanlar sayılır). Araç ilk hakkın ne zaman açılacağını yazar; `--retry-minutes` ile çalışıyorsan o saate kadar bekleyip aynı talebi gönderir.
 - **"Faucet bu internet bağlantısını kısa süreliğine sınırladı (HTTP 429)"**: kısa sürede çok istek gitti. 15–30 dakika bekle, sonra `claim`'i bir kez çalıştır. Arka arkaya denemek süreyi uzatır. Sabırlı modda (`--retry-minutes`) araç kısa sınırlamalarda kendisi bekleyip devam eder.
 - **"Faucet'e ulaşılamadı"**: internet bağlantın bir an koptu ya da faucet cevap vermedi; talep gitmedi, hiçbir şey ödenmedi. Sabırlı modda araç kendisi bekleyip devam eder; normal `claim`'de birkaç dakika sonra yeniden çalıştır.
-- **"FLOP ağına bağlanılamadı"**: FLOP'un herkese açık bağlantı noktası şu an çok yavaş ya da yanıt vermiyor. Birkaç dakika sonra tekrar dene.
-- **"FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor"**: bağlantı çalışırken koptu; araç 15 dakikaya kadar kendisi bekler ve devam eder. Bu süre dolarsa "bağlantı uzun süredir yok" yazıp durur: ağ düzelince komutu yeniden çalıştır, yarım kalan kanal varsa önce `recover --wait`.
-- **Ekranda İngilizce "RPC-CORE … No response received from RPC endpoint" satırları akıyor**: FLOP ağıyla bağlantı koptu ya da ağ cevap vermiyor. Ctrl+C ile durdur. Birkaç dakika sonra `node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait` çalıştır: yarım kalan kanalı bulur ve gerekiyorsa parayı geri alır (~20–25 dk). Sonra `spend`'i yeniden başlat. Para kaybolmaz; her kanal önceden kayıt defterine yazılır.
+- **"Ağa bağlanılamadı; … sn sonra tekrar denenecek"**: FLOP'un herkese açık bağlantı noktası bağlantıları zaman zaman düşürüyor; araç ~5 dakika boyunca kendisi tekrar dener, bir şey yapman gerekmez.
+- **"FLOP ağına bağlanılamadı"**: araç ~5 dakika denedi, bağlantı noktası hâlâ yanıt vermiyor. Birkaç dakika sonra komutu yeniden çalıştır.
+- **"FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor"**: bağlantı çalışırken koptu; araç 15 dakikaya kadar kendisi bekler ve devam eder. Bir kanalın iadesini beklerken bu süre bir saattir; ağ gelince iadeyi kendisi gönderir. Süre dolarsa "bağlantı uzun süredir yok" yazıp durur: ağ düzelince komutu yeniden çalıştır, yarım kalan kanal varsa önce `recover --wait`.
+- **"(FLOP ağıyla bağlantı koptu; araç kendisi yeniden bağlanıyor)"**: bağlantı bir an koptu; araç kendisi yeniden bağlanır. Eski sürümlerde bu, ekranda akan İngilizce "API-WS / RPC-CORE" satırlarıydı (görmek istersen komutun başına `KFA_DEBUG=1` ekle). Not uzun süre tekrar edip hiçbir şey ilerlemiyorsa Ctrl+C ile durdur; birkaç dakika sonra `node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait` yarım kalan kanalı bulur ve gerekiyorsa parayı geri alır. Para kaybolmaz; her kanal önceden kayıt defterine yazılır.
+- **"… kanalı onaylamadı; 6 saat boyunca seçilmeyecek"**: miner kanalı açmadı; kilitli para süre dolunca iade edilir (araç ya da SDK yapar). Araç bu miner'ı sonraki çalıştırmalarda da 6 saat seçmez.
 - **"Cüzdan dosyası bulunamadı"**: komuttaki `flop-wallet-XXXX.json` yerine kendi dosyanın adını yazmamış olabilirsin. En kolayı: dosyayı terminal penceresine sürükleyip bırak.
 - **"Bu dosya bir FLOP cüzdan dosyası değil"**: büyük ihtimalle yedek dosyasını (`technocore-identity-….json`) verdin. DID Studio'nun 2. adımındaki **Cüzdan dosyasını indir** ile gelen `flop-wallet-….json` dosyasını kullan.
 - **"Cüzdan açılamadı"**: parola yanlış ya da dosya bozuk. DID parolanı kullan.

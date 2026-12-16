@@ -192,6 +192,11 @@ test("prompt and reply helpers", () => {
   assert.equal(cleanReply("<think>sadece düşünce"), "");
   assert.equal(cleanReply("/yes /yes Blokzincir, bir defterdir."), "Blokzincir, bir defterdir.");
   assert.equal(cleanReply("Yanıt 1/2 oranında"), "Yanıt 1/2 oranında");
+  // A leaked chat-template role line goes; a sentence that merely starts with the word stays.
+  assert.equal(cleanReply("assistant\nBlokzincir bir defterdir."), "Blokzincir bir defterdir.");
+  assert.equal(cleanReply("<think></think>\n\nAssistant: Blokzincir bir defterdir."), "Blokzincir bir defterdir.");
+  assert.equal(cleanReply("<|im_start|>assistant\nKısa cevap."), "Kısa cevap.");
+  assert.equal(cleanReply("Assistant professors teach."), "Assistant professors teach.");
 });
 
 test("messages: both languages, placeholders, reasons", () => {

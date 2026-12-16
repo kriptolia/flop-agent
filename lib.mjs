@@ -255,6 +255,8 @@ export function cleanReply(text) {
   let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, " ");
   const open = s.indexOf("<think>");
   if (open !== -1) s = s.slice(0, open);
+  // Some miners leak the chat template's role line ("assistant" on its own line, or "Assistant:") before the answer.
+  s = s.replace(/^\s*(?:<\|im_start\|>)?assistant\s*(?::|\r?\n)\s*/i, "");
   // Small Qwen3 models sometimes echo switch words such as "/yes" before the answer.
   return s.replace(/\s+/g, " ").trim().replace(/^(?:\/[A-Za-z_]+\s*)+/, "").trim();
 }
@@ -292,7 +294,7 @@ Seçenekler:
   --keystore <dosya>        DID Studio'dan indirilen flop-wallet-*.json (miners dışında gerekli)
   --budget <FLOP>           spend: miner'lara ödenecek toplam üst sınır (varsayılan 0.2)
   --per-session <FLOP>      spend: oturum başına ödeme (varsayılan 0.05)
-  --max-per-session <FLOP>  oturum başına en çok; miner'ın istediği tutar bunu aşarsa atlanır (varsayılan 0.5)
+  --max-per-session <FLOP>  oturum başına en çok; miner'ın istediği tutar bunu aşarsa atlanır (varsayılan 0.5; en az --per-session kadar)
   --sessions <n>            spend: en çok oturum (varsayılan 10)
   --model <slug>            yalnız bu modeli sunan miner'lar (ör. qwen/qwen3-8b)
   --prompt "<metin>"        spend: sabit soru (yoksa kısa sorular sırayla)
@@ -300,7 +302,7 @@ Seçenekler:
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
-  --retry-minutes <dk>      claim: faucet meşgulse bu kadar dakika boyunca tekrar dener (en çok 720)
+  --retry-minutes <dk>      claim: faucet meşgul ya da boşken bu kadar dakika boyunca tekrar dener (en çok 720)
   --no-wait                 spend: takılan kanalın iadesini bekleme (sonra recover)
   --ignore-fees             spend: ağ ücretleri yüksekken de harca (normalde --yes ile başlamaz)
   --max-fee-multiplier <x>  spend: SDK'nın ücret çarpanı sınırı (varsayılan 50, en çok 100); yüksek ücreti kabul ediyorsan yükselt
@@ -361,7 +363,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     channelClosed: "     Kanal kapalı; kilitli para kalmadı.",
     paymentUnclear: "     Kanal kapandı, kilitli para kalmadı; ödemenin miner'a gidip gitmediği FLOPScan'de henüz görünmüyor. Sonradan görünürse araç bir sonraki status, claim ya da spend'de oturumu tamam sayar.",
     paymentLandedLater: "Önceki bir oturumun ödemesi FLOPScan'de göründü ✓ (kanal {channel}, miner'a {paid} FLOP); tamam sayıldı.",
-    longReply: "Not: --max-tokens {n} uzun bir yanıt ister. SDK miner'ın yanıtını en fazla 60 sn bekler; yavaş miner'larda oturum zaman aşımına düşebilir. 1024 ve altı daha güvenli.",
+    longReply: "Not: --max-tokens {n} çok uzun bir yanıt ister. SDK miner'ın yanıtını en fazla ~4 dk (255 sn) bekler; yavaş miner'larda oturum zaman aşımına düşebilir. 4096 ve altı daha güvenli.",
     refunded: "     İade edildi: {amount} FLOP (işlem {tx})",
     finalized: "     Ödeme kesinleştirildi: miner'a {paid} FLOP (işlem {tx})",
     refundLater: "     İade daha sonra: node kfa.mjs recover --keystore <dosya> --wait",
@@ -398,6 +400,16 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     locale: "tr-TR",
     rpcUnreachable: "FLOP ağına bağlanılamadı ({rpc}): ağ şu an çok yavaş ya da yanıt vermiyor. Birkaç dakika sonra tekrar dene.",
     rpcWait: "     FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor (en çok {min} dk)...",
+    connectRetry: "     Ağa bağlanılamadı; {sec} sn sonra tekrar denenecek (en çok ~{min} dk)...",
+    rpcNoise: "     (FLOP ağıyla bağlantı koptu; araç kendisi yeniden bağlanıyor)",
+    faucetEmptyRetry: "     Faucet'in kasası boş (FLOP operatörü dolduracak); aynı talep {min} dk sonra yeniden gönderilecek, iki kez ödenmez (yaklaşık {left} dk daha denenecek)...",
+    faucetEmpty: "Faucet'in kasası şu an boş; FLOP operatörü doldurunca yeniden hibe veriyor (bu günlük sınır değil). Aynı talep saklandı. Beklerken otomatik denemek için: claim --retry-minutes 720 (iki kez ödenmez).",
+    ipCapWait: "     Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı; ilk hak {at} civarı açılıyor. O zamana kadar bekleyip aynı talebi göndereceğim...",
+    ipCap: "Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı (aynı bağlantıdaki tüm cüzdanlar sayılır). İlk hak {at} civarı açılır; o zaman claim'i çalıştır ya da --retry-minutes ile bekleyerek dene. Aynı talep saklandı.",
+    ipCapWaitRetry: "     Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı; aynı talebi {min} dk sonra yeniden göndereceğim...",
+    ipCapLater: "Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı (aynı bağlantıdaki tüm cüzdanlar sayılır). Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene. Aynı talep saklandı.",
+    minerCooledDown: "     {host} kanalı onaylamadı; 6 saat boyunca seçilmeyecek.",
+    minersCooling: "Son 6 saatte kanal onaylamayan {n} miner atlanıyor.",
     rpcLost: "FLOP ağıyla bağlantı uzun süredir yok ({rpc}). Ağ düzelince komutu yeniden çalıştır; yarım kalan kanal varsa önce recover --wait.",
     badFeeCeiling: "--max-fee-multiplier için 1 ile {max} arasında bir sayı yaz, ör. 100 (yazılan: \"{value}\").",
     feeCapHint: "Yine de harcamak istersen komutun sonuna --max-fee-multiplier {max} ekle; ücret şu an oturum başına ~{session} FLOP (ödemeye ek).",
@@ -487,7 +499,7 @@ Options:
   --keystore <file>         flop-wallet-*.json from DID Studio (needed except for miners)
   --budget <FLOP>           spend: most to pay miners in this run (default 0.2)
   --per-session <FLOP>      spend: payment per session (default 0.05)
-  --max-per-session <FLOP>  most per session; a miner asking more is skipped (default 0.5)
+  --max-per-session <FLOP>  most per session; a miner asking more is skipped (default 0.5, at least --per-session)
   --sessions <n>            spend: most sessions (default 10)
   --model <slug>            only miners serving this model (e.g. qwen/qwen3-8b)
   --prompt "<text>"         spend: fixed prompt (otherwise short prompts rotate)
@@ -495,7 +507,7 @@ Options:
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
-  --retry-minutes <min>     claim: while the faucet is busy, keep trying for this many minutes (at most 720)
+  --retry-minutes <min>     claim: while the faucet is busy or empty, keep trying for this many minutes (at most 720)
   --no-wait                 spend: do not wait to refund a stuck channel (run recover later)
   --ignore-fees             spend: spend even while network fees are high (otherwise --yes does not start)
   --max-fee-multiplier <x>  spend: the SDK's fee multiplier ceiling (default 50; at most 100), if you accept high fees
@@ -556,7 +568,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     channelClosed: "     Channel closed; nothing left locked.",
     paymentUnclear: "     Channel closed, nothing left locked; FLOPScan does not show yet whether the miner was paid. If it shows up later, the tool counts the session at the next status, claim or spend.",
     paymentLandedLater: "An earlier session's payment showed up on FLOPScan ✓ (channel {channel}, {paid} FLOP to the miner); counted as done.",
-    longReply: "Note: --max-tokens {n} asks for a long reply. The SDK waits at most 60 s for the miner's reply; on slow miners the session can time out. 1024 or less is safer.",
+    longReply: "Note: --max-tokens {n} asks for a very long reply. The SDK waits up to ~4 min (255 s) for the miner's reply; on slow miners the session can time out. 4096 or less is safer.",
     refunded: "     Refunded: {amount} FLOP (tx {tx})",
     finalized: "     Payment finalized: {paid} FLOP to the miner (tx {tx})",
     refundLater: "     Refund later: node kfa.mjs recover --keystore <file> --wait",
@@ -593,6 +605,16 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     locale: "en-GB",
     rpcUnreachable: "Could not connect to the FLOP network ({rpc}): it is very slow or not answering right now. Try again in a few minutes.",
     rpcWait: "     The connection to the FLOP network dropped; waiting for it to come back (up to {min} min)...",
+    connectRetry: "     Could not connect; trying again in {sec} s (for up to ~{min} min)...",
+    rpcNoise: "     (The connection to the FLOP network dropped; the tool reconnects by itself)",
+    faucetEmptyRetry: "     The faucet is out of funds (FLOP's operator refills it); sending the same request again in {min} min, it is never paid twice (about {left} more minutes)...",
+    faucetEmpty: "The faucet is out of funds right now; it pays again once FLOP's operator refills it (this is not the daily limit). The same request is kept. To keep trying while you wait: claim --retry-minutes 720 (it is never paid twice).",
+    ipCapWait: "     This connection (IP) reached its limit of 3 grants per 24 hours; the first slot frees up around {at}. Waiting until then, then sending the same request...",
+    ipCap: "This connection (IP) reached its limit of 3 grants per 24 hours (every wallet on the connection counts). The first slot frees up around {at}; run claim then, or wait with --retry-minutes. The same request is kept.",
+    ipCapWaitRetry: "     This connection (IP) reached its limit of 3 grants per 24 hours; sending the same request again in {min} min...",
+    ipCapLater: "This connection (IP) reached its limit of 3 grants per 24 hours (every wallet on the connection counts). Run claim again in a few hours, or wait with --retry-minutes. The same request is kept.",
+    minerCooledDown: "     {host} did not acknowledge the channel; it is skipped for 6 hours.",
+    minersCooling: "Skipping {n} miner(s) that did not acknowledge a channel in the last 6 hours.",
     rpcLost: "No connection to the FLOP network for a long time ({rpc}). Run the command again once it is back; for a half-done channel run recover --wait first.",
     badFeeCeiling: "--max-fee-multiplier needs a number from 1 to {max}, e.g. 100 (given: \"{value}\").",
     feeCapHint: "To spend anyway, add --max-fee-multiplier {max} to the command; fees are now ~{session} FLOP per session (on top of the payment).",

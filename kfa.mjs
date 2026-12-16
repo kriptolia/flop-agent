@@ -21,7 +21,7 @@ import {
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.18";
+export const VERSION = "0.1.19";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -50,14 +50,26 @@ const RECOMMENDED_FEE_CEILING_RAW = 50n * FIXED;
 const RPC_RETRY_MS = 15 * 60e3;
 const RPC_RETRY_STEP_MS = 15000;
 const TRANSIENT_RPC = /WebSocket is not connected|disconnected from|No response received from RPC|Abnormal Closure|\b1006\b|socket hang up|ECONNRESET|ETIMEDOUT/i;
-// The SDK (0.17.1) sends async claims when the faucet offers them and follows the receipt for at most this long per
+// The first connection: the SDK makes three quick attempts; when the public RPC drops handshakes (15 Dec: 3 of 8
+// opened), the tool tries again with growing pauses for this long before it gives up.
+const CONNECT_RETRY_MS = 5 * 60e3;
+// While a channel's escrow waits for its refund, an RPC outage is waited out this long (15 Dec: over an hour).
+const REFUND_RPC_RETRY_MS = 60 * 60e3;
+// A miner that never acknowledged a force-open is skipped by later runs for this long (FLOPScan does not list a
+// channel that was never acknowledged, so its refund ratio does not show it).
+const MINER_COOLDOWN_MS = 6 * 3600e3;
+// The SDK (0.17.2) sends async claims when the faucet offers them and follows the receipt for at most this long per
 // call; a claim still queued after that is asked again with the same signed request (same answer, never paid twice).
 const CLAIM_TIMEOUT_MS = 120000;
+// The faucet out of funds (HTTP 503 low_balance, Retry-After 600): the same request goes again after its Retry-After,
+// up to this long. The IP's 3 grants a day (HTTP 429 ip_daily_budget): waited until the slot frees, or this long.
+const EMPTY_WAIT_SECONDS = 600;
+const IP_CAP_WAIT_SECONDS = 1800;
 // FLOPScan can show a settled channel a little after it leaves the chain; a payment the SDK could not confirm is
 // looked up for this long before the run moves on (later runs look again).
 const OUTCOME_WAIT_MS = 120e3;
-// The SDK waits at most 60 s for a miner's reply; longer replies than this often run out of time on slow miners.
-const LONG_REPLY_TOKENS = 1500;
+// The SDK (0.17.2) waits up to 255 s for a miner's text reply; longer replies than this can run out of time on slow miners.
+const LONG_REPLY_TOKENS = 4096;
 const RATE_LIMIT_PAUSE_SECONDS = 300; // --retry-minutes: after a 429, wait at least this long, then send the same request
 const MAX_RATE_LIMIT_PAUSE_SECONDS = 900; // a longer 429 ends the run (the request is kept for later)
 const CHAIN_CACHE_MS = 30 * 60e3;
@@ -209,12 +221,33 @@ async function loadWallet(keystorePath, t) {
   return pair;
 }
 
-async function connectReadOnly(rpc) {
-  return deps.sdk.connectFlopApi(rpc, undefined, { expectedGenesisHash: TESTNET_GENESIS });
+/**
+ * The first connection, tried again with growing pauses (10 s, 20 s, 40 s, then a minute) for up to CONNECT_RETRY_MS
+ * while the RPC drops handshakes. A wrong chain or a runtime this SDK does not know is not retried.
+ */
+async function connectWithRetry(open, t) {
+  const stopAt = deps.now() + CONNECT_RETRY_MS;
+  let pause = 10000;
+  for (;;) {
+    try {
+      return await open();
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      const retryable = /RPC unreachable/i.test(message) || TRANSIENT_RPC.test(message);
+      if (retryable === false || ["GENESIS_MISMATCH", "RUNTIME_INCOMPATIBLE"].includes(error?.code) || deps.now() + pause > stopAt) throw error;
+      log(t("connectRetry", { sec: Math.round(pause / 1000), min: Math.max(1, Math.ceil((stopAt - deps.now()) / 60e3)) }));
+      await deps.sleep(pause);
+      pause = Math.min(60000, pause * 2);
+    }
+  }
 }
 
-async function connectSigner(rpc, pair) {
-  return deps.sdk.FlopClient.createWithKeypair(rpc, pair, { expectedGenesisHash: TESTNET_GENESIS });
+async function connectReadOnly(rpc, t) {
+  return connectWithRetry(() => deps.sdk.connectFlopApi(rpc, undefined, { expectedGenesisHash: TESTNET_GENESIS }), t);
+}
+
+async function connectSigner(rpc, pair, t) {
+  return connectWithRetry(() => deps.sdk.FlopClient.createWithKeypair(rpc, pair, { expectedGenesisHash: TESTNET_GENESIS }), t);
 }
 
 /**
@@ -479,6 +512,28 @@ function rememberMinimum(address, min) {
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(`${minimumsFile()}.tmp`, JSON.stringify(raw, null, 2), { mode: 0o600 });
   renameSync(`${minimumsFile()}.tmp`, minimumsFile());
+}
+
+const cooldownFile = () => join(stateDir(), "miner-cooldown.json");
+
+/** Miners that never acknowledged a force-open, skipped until their time is up: address -> until (ms). */
+function loadCooldowns() {
+  try {
+    const raw = JSON.parse(readFileSync(cooldownFile(), "utf8"));
+    const out = new Map();
+    for (const [address, until] of Object.entries(raw)) if (Number(until) > deps.now()) out.set(address, Number(until));
+    return out;
+  } catch {
+    return new Map();
+  }
+}
+
+function rememberCooldown(address) {
+  const live = loadCooldowns();
+  live.set(address, deps.now() + MINER_COOLDOWN_MS);
+  mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+  writeFileSync(`${cooldownFile()}.tmp`, JSON.stringify(Object.fromEntries(live), null, 2), { mode: 0o600 });
+  renameSync(`${cooldownFile()}.tmp`, cooldownFile());
 }
 
 function sameAccount(claimed, miner) {
@@ -776,13 +831,14 @@ export async function waitAndRefund(client, journal, entry, t, maxWaitMs = 45 * 
       step = await recoverOnce(client, journal, entry, true, t, OUTCOME_WAIT_MS);
       failingSince = null;
     } catch (error) {
-      // A dropped connection is waited out (the provider reconnects); a long outage leaves the refund for later.
+      // A dropped connection is waited out (the provider reconnects), for up to an hour while escrow is locked: the
+      // refund goes out as soon as the network is back. A longer outage leaves it for `recover --wait`.
       failingSince ??= deps.now();
       if (deps.now() - lastError >= 120e3) {
         log(t("rpcError", { error: String(error?.message ?? error).split("\n")[0].slice(0, 160) }));
         lastError = deps.now();
       }
-      if (deps.now() - failingSince >= RPC_RETRY_MS) {
+      if (deps.now() - failingSince >= REFUND_RPC_RETRY_MS) {
         log(t("refundLater"));
         return entry.status;
       }
@@ -805,10 +861,11 @@ export async function waitAndRefund(client, journal, entry, t, maxWaitMs = 45 * 
         }
         lastNote = deps.now();
       }
-    }
-    if (deps.now() > stopAt) {
-      log(t("refundLater"));
-      return entry.status;
+      // The overall bound applies while the chain answers; an outage is bounded by REFUND_RPC_RETRY_MS above.
+      if (deps.now() > stopAt) {
+        log(t("refundLater"));
+        return entry.status;
+      }
     }
     await deps.sleep(30000);
   }
@@ -832,6 +889,7 @@ function startHeartbeat(api, entry, t, onStall, everyMs = 60000) {
         state = info.state ?? "none";
         block = String(info.block);
         if (info.state !== null) entry.seenOnChain = true;
+        if (info.state !== null) entry.lastState = info.state; // PendingAck until the miner acknowledges
         if ((info.state === "Open" || info.state === "PendingAck") && info.block > info.end + STALL_BLOCKS) onStall();
       }
       const minutes = Math.round((deps.now() - started) / 60000);
@@ -923,10 +981,14 @@ const isQueued = (r) => r.success !== true && r.outcome === "unknown"
 const isCapacityFull = (r) => isFaucetBusy(r) && r.queue === "busy";
 /** Final and unpaid: the faucet could not send (or prepare) the grant; the next try signs a higher nonce. */
 const isTransferFailed = (r) => r.reason === "transfer_failed" || r.reason === "transfer_preparation_failed";
+/** The faucet itself is out of funds (HTTP 503 low_balance, 15–16 Dec): it pays again after an operator refills it. */
+const isFaucetEmpty = (r) => r.reason === "low_balance" || /faucet is out of funds/i.test(String(r.error ?? ""));
+/** This IP used its 3 grants of the last 24 hours (HTTP 429 ip_daily_budget): every wallet on the connection counts. */
+const isIpCap = (r) => r.reason === "ip_daily_budget" || /ip_daily_budget/i.test(String(r.error ?? ""));
 
 /**
- * What a claim answer means for the next try (flop.network/llms.txt, "Get Testnet FLOP"): "queued", "full",
- * "noAnswer" and "unclear" repeat the same signed request; "busy" and "failed" sign a higher nonce; the rest stop.
+ * What a claim answer means for the next try (flop.network/llms.txt, "Get Testnet FLOP"): "queued", "full", "empty",
+ * "ipCap", "noAnswer" and "unclear" repeat the same signed request; "busy" and "failed" sign a higher nonce; the rest stop.
  */
 function claimKind(r) {
   if (r.success === true) return "ok";
@@ -934,10 +996,12 @@ function claimKind(r) {
   if (isQueued(r)) return "queued";
   if (capReason(r) !== null) return "cap";
   if (isBlocked(r)) return "blocked";
+  if (isIpCap(r)) return "ipCap";
   if (isRateLimited(r)) return "limited";
   if (isTransferFailed(r)) return "failed";
   if (isCapacityFull(r)) return "full";
   if (isFaucetBusy(r)) return "busy";
+  if (isFaucetEmpty(r)) return "empty";
   if (isNoAnswer(r)) return "noAnswer";
   if (r.outcome === "unknown") return "unclear";
   return "refused";
@@ -975,6 +1039,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
   const patient = retryMinutes > 0;
   const deadline = deps.now() + retryMinutes * 60e3;
   let noted = -Infinity;
+  let emptyNoted = -Infinity;
   log(patient ? t("claimingPatient", { min: retryMinutes }) : t("claiming"));
   if (patient && deps.keepAwake() === true) log(t("keepAwake"));
   // One signature per nonce, kept with it in the journal: a repeat sends the same signed bytes.
@@ -1017,6 +1082,22 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
           wait = Math.max(RATE_LIMIT_PAUSE_SECONDS, Number(r.retryAfterSeconds ?? 0));
           if (wait > MAX_RATE_LIMIT_PAUSE_SECONDS || deps.now() + wait * 1000 > deadline) break;
           log(t("rateLimitedPause", { min: Math.ceil(wait / 60) }));
+        } else if (kind === "ipCap") {
+          // The slot frees when this IP's oldest grant of the last 24 hours turns a day old: wait for it, not every minute.
+          const after = Number(r.retryAfterSeconds);
+          const known = Number.isFinite(after) && after > 0;
+          wait = known ? Math.ceil(after) + 5 : IP_CAP_WAIT_SECONDS;
+          if (deps.now() + wait * 1000 > deadline) break;
+          log(known ? t("ipCapWait", { at: whenText(undefined, wait, t) }) : t("ipCapWaitRetry", { min: Math.ceil(wait / 60) }));
+        } else if (kind === "empty") {
+          // Out of funds until an operator refills it: ask again after its Retry-After (600 s), with a line every half hour.
+          const after = Number(r.retryAfterSeconds);
+          wait = Math.min(EMPTY_WAIT_SECONDS, Math.max(CLAIM_SPACING_SECONDS, Number.isFinite(after) && after > 0 ? after : EMPTY_WAIT_SECONDS));
+          if (deps.now() + wait * 1000 > deadline) break;
+          if (deps.now() - emptyNoted >= 30 * 60e3) {
+            log(t("faucetEmptyRetry", { min: Math.ceil(wait / 60), left: Math.max(1, Math.round((deadline - deps.now()) / 60e3)) }));
+            emptyNoted = deps.now();
+          }
         } else {
           wait = Math.min(300, claimPace(kind, r));
           if (deps.now() + wait * 1000 > deadline) break;
@@ -1074,6 +1155,15 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
     log(t("faucetBlocked", { detail: faucetDetail(r) }));
     return false;
   }
+  if (kind === "empty") {
+    log(t("faucetEmpty")); // nothing was reserved or paid: the same request is kept for the next claim
+    return false;
+  }
+  if (kind === "ipCap") {
+    const after = Number(r.retryAfterSeconds);
+    log(Number.isFinite(after) && after > 0 ? t("ipCap", { at: whenText(undefined, after, t) }) : t("ipCapLater"));
+    return false; // the request never reached a grant: keep its nonce
+  }
   if (kind === "limited") {
     const after = Number(r.retryAfterSeconds ?? 0);
     log(after >= 60 ? t("faucetLimitedFor", { min: Math.ceil(after / 60) }) : t("faucetLimited"));
@@ -1116,10 +1206,13 @@ function settings(opts, t) {
       throw new Error(t("badInt", { name: `--${name}`, value: String(opts[name]) }));
     }
   };
+  const perSession = amount("per-session", "0.05");
   return {
     budget: amount("budget", "0.2"),
-    perSession: amount("per-session", "0.05"),
-    maxPerSession: amount("max-per-session", "0.5"),
+    perSession,
+    // The cap is at least the payment the user asked for: --per-session 3 alone means sessions of 3 (the plan line
+    // already said so; before 0.1.19 the default 0.5 cap then left every miner out).
+    maxPerSession: maxBig(perSession, amount("max-per-session", "0.5")),
     sessions: whole("sessions", 10),
     maxTokens: whole("max-tokens", 128),
     pauseSeconds: whole("pause", 10),
@@ -1155,7 +1248,7 @@ function actionText(t, plan) {
 async function cmdMiners(opts, t) {
   const s = settings(opts, t);
   log(t("connecting", { rpc: opts.rpc }));
-  const api = await connectReadOnly(opts.rpc);
+  const api = await connectReadOnly(opts.rpc, t);
   try {
     const candidates = await loadCandidates(opts, t);
     log(t("loadingMiners", { count: candidates.length }));
@@ -1173,7 +1266,7 @@ async function cmdMiners(opts, t) {
 async function withWallet(opts, t, fn) {
   const pair = await loadWallet(opts.keystore, t);
   log(t("connecting", { rpc: opts.rpc }));
-  const client = await connectSigner(opts.rpc, pair);
+  const client = await connectSigner(opts.rpc, pair, t);
   try {
     const journal = openJournal(pair.address);
     log(t("wallet", { address: pair.address }));
@@ -1350,6 +1443,11 @@ async function cmdSpend(opts, t, lang) {
     const candidates = await loadCandidates(opts, t);
     const catalog = await loadCatalog();
     const cooldown = new Set();
+    // Miners that left a force-open unacknowledged in an earlier run sit out their time (MINER_COOLDOWN_MS).
+    const cooling = loadCooldowns();
+    const coolingHere = candidates.filter((c) => cooling.has(c.address)).length;
+    if (coolingHere > 0) log(t("minersCooling", { n: coolingHere }));
+    for (const c of candidates) if (cooling.has(c.address)) cooldown.add(c.address);
     let spent = 0n;
     const runEntries = []; // this run's channels, to tell network fees from escrow still locked
     let settled = 0;
@@ -1400,6 +1498,8 @@ async function cmdSpend(opts, t, lang) {
           printCheapestHint(ranking, t, s.maxPerSession);
           break;
         }
+        // Waiting does not lift the cap: say at once which cap would reach a miner, then look again as before.
+        if (idleRounds === 1) printCheapestHint(ranking, t, s.maxPerSession);
         log(t("noMinerRetry", { sec: 120 }));
         await deps.sleep(120000);
         continue;
@@ -1454,6 +1554,15 @@ async function cmdSpend(opts, t, lang) {
         log(t("sessionFail", { n, error: message.slice(0, 300) }));
         const diag = error?.stalled ? undefined : deps.sdk.getDirectSessionDiagnostics?.(error);
         if (diag?.recovery) log(t("sdkRecovery", { code: diag.recovery.code, outcome: diag.recovery.outcome }));
+        // The miner never acknowledged the force-open (the SDK says so, or the channel was still PendingAck when the
+        // session gave up at least 15 minutes in; acknowledgements come within ~6): later runs skip it for a while too.
+        const waitedLong = deps.now() - Date.parse(entry.createdAt) >= 15 * 60e3;
+        const neverAcked = /acknowledg\w* timed out/i.test(message) || diag?.failure?.code === "ACK_TIMEOUT"
+          || diag?.recovery?.code === "FORCE_OPEN_EXPIRED" || (entry.lastState === "PendingAck" && waitedLong);
+        if (neverAcked) {
+          rememberCooldown(chosen.address);
+          log(t("minerCooledDown", { host: hostOf(chosen.endpoint) }));
+        }
         if (message.includes("open submission outcome unknown")) log(t("openUnknown"));
         const causes = [message, error?.cause?.message, ...(Array.isArray(error?.cause?.errors) ? error.cause.errors.map((e) => e?.message) : [])];
         const named = parseMinimumEscrow(causes.join(" "));
@@ -1508,12 +1617,46 @@ async function cmdSpend(opts, t, lang) {
 
 // ---------- main ----------
 
+/**
+ * The polkadot client logs every dropped connection and failed request ("API-WS: disconnected …", "RPC-CORE: … Failed
+ * WS Request"); the tool already waits those out and says so. They become one short note at most every 5 minutes.
+ * KFA_DEBUG=1 shows them as they are. Returns a function that puts the console back.
+ */
+function quietRpcNoise(t) {
+  if (process.env.KFA_DEBUG !== undefined) return () => {};
+  const kept = { error: console.error, warn: console.warn };
+  const isNoise = (args) => args.length >= 2 && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(args[0]))
+    && /^\s*(API-WS|RPC-CORE):$/.test(String(args[1]));
+  let lastNote = -Infinity;
+  for (const name of ["error", "warn"]) {
+    const original = kept[name];
+    console[name] = (...args) => {
+      if (isNoise(args) === false) return original(...args);
+      if (deps.now() - lastNote >= 5 * 60e3) {
+        lastNote = deps.now();
+        log(t("rpcNoise"));
+      }
+      return undefined;
+    };
+  }
+  return () => Object.assign(console, kept);
+}
+
 export async function main(argv) {
   // The public RPC can be slow to answer; the SDK's own connect timeout is 10 s.
   if (process.env.FLOP_RPC_TIMEOUT_MS === undefined) process.env.FLOP_RPC_TIMEOUT_MS = "60000";
   const { command, opts, rest } = parseArgs(argv);
   const lang = opts.lang === "en" ? "en" : "tr";
   const t = makeT(lang);
+  const restoreConsole = quietRpcNoise(t);
+  try {
+    return await mainWith(command, opts, rest, t, lang);
+  } finally {
+    restoreConsole();
+  }
+}
+
+async function mainWith(command, opts, rest, t, lang) {
   const unknown = unknownOptions(opts);
   if (unknown.length > 0) {
     log(t("badOption", { names: unknown.join(", ") }));

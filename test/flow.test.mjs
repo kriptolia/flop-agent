@@ -648,11 +648,11 @@ test("spend: a payment FLOPScan does not show yet is named as unclear, and count
   assert.doesNotMatch(again.out, /Önceki bir oturumun ödemesi/, "counted once");
 });
 
-test("spend: a long reply limit gets a note about the SDK's 60 s wait", async () => {
+test("spend: a very long reply limit gets a note about the SDK's 255 s wait", async () => {
   const w = world();
-  const long = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-tokens", "4096"]);
-  assert.match(long.out, /Not: --max-tokens 4096 uzun bir yanıt ister\. SDK miner'ın yanıtını en fazla 60 sn bekler/);
-  const short = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-tokens", "1024"]);
+  const long = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-tokens", "8192"]);
+  assert.match(long.out, /Not: --max-tokens 8192 çok uzun bir yanıt ister\. SDK miner'ın yanıtını en fazla ~4 dk \(255 sn\) bekler/);
+  const short = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--max-tokens", "4096"]);
   assert.doesNotMatch(short.out, /uzun bir yanıt/);
 });
 
@@ -797,10 +797,14 @@ test("an unreachable RPC gets a plain message", async () => {
   w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async () => {
     throw new Error("RPC unreachable: could not connect to wss://testnet.flop.network: RPC unreachable: connection to wss://testnet.flop.network timed out after 60 seconds");
   } } };
+  const start = w.clock.ms;
   const { code, out } = await run(w, ["status", "--keystore", keystore]);
   assert.equal(code, 1);
   assert.match(out, /Hata: FLOP ağına bağlanılamadı \(wss:\/\/testnet\.flop\.network\): ağ şu an çok yavaş/);
   assert.equal(process.env.FLOP_RPC_TIMEOUT_MS, "60000");
+  // Tried again with growing pauses (10, 20, 40, 60, 60, 60 s) for about five minutes before giving up.
+  assert.equal((out.match(/Ağa bağlanılamadı; \d+ sn sonra tekrar denenecek/g) ?? []).length, 6, out);
+  assert.equal(w.clock.ms - start, 250e3);
 });
 
 test("claim: a rate-limited faucet (429 page) keeps the request for later and prints no HTML", async () => {
@@ -1159,4 +1163,158 @@ test("a network runtime this SDK does not know is explained: update the tool", a
   assert.ok(out.includes(`Hata: FLOP ağı güncellendi ve aracın bu sürümü (${VERSION}) yeni ağla çalışamıyor. Aracı güncelle (rehberde 9. adım)`), out);
   assert.match(out, /REHBER\.md#9-güncelleme/);
   assert.equal(w.calls.length, 0);
+});
+
+// ---------- 0.1.19 ----------
+
+test("the first connection is tried again with growing pauses until the RPC answers", async () => {
+  const w = world();
+  const create = w.deps.sdk.FlopClient.createWithKeypair;
+  let fails = 2;
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async (...a) => {
+    if (fails > 0) {
+      fails--;
+      throw new Error("RPC unreachable: could not connect to wss://testnet.flop.network: disconnected from wss://testnet.flop.network: 1006:: Abnormal Closure");
+    }
+    return create(...a);
+  } } };
+  const start = w.clock.ms;
+  const { code, out } = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(code, 0, out);
+  assert.match(out, /Ağa bağlanılamadı; 10 sn sonra tekrar denenecek \(en çok ~5 dk\)/);
+  assert.match(out, /Ağa bağlanılamadı; 20 sn sonra tekrar denenecek/);
+  assert.match(out, /Bakiye: 2(\.0+)? FLOP/);
+  assert.equal(w.clock.ms - start, 30e3);
+});
+
+test("spend: --per-session alone sets the session size; a cap below every miner is named at once", async () => {
+  const w = world();
+  const big = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--per-session", "0.9", "--budget", "1"]);
+  assert.equal(big.code, 0, big.out);
+  const sessions = w.calls.filter((c) => c[0] === "session");
+  assert.equal(sessions.length, 1, big.out);
+  assert.equal(sessions[0][2], parseFlop("0.9"));
+  assert.match(big.out, /\[1\] Tamam ✓/);
+
+  const low = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--per-session", "0.01", "--max-per-session", "0.01"]);
+  const hint = low.out.indexOf("Oturum sınırının (0.0100 FLOP) altında uygun miner yok.");
+  assert.ok(hint !== -1, low.out);
+  assert.ok(hint < low.out.indexOf("Uygun miner yok; 120 sn sonra"), "the cap is named before the first wait");
+});
+
+const EMPTY = {
+  success: false, outcome: "unknown", status: 503, reason: "low_balance", retryAfterSeconds: 600,
+  error: "Faucet request failed: HTTP 503 - The faucet is out of funds: its balance, less grants already reserved, is at its floor. It pays claims again after an operator refills it; retry later. This is not the shared daily limit.",
+};
+
+test("claim: an empty faucet keeps the same request; with --retry-minutes it is asked every 10 minutes until refilled", async () => {
+  const answers = [EMPTY];
+  const w = world({ faucet: answers });
+  const plain = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(plain.out, /Faucet'in kasası şu an boş; FLOP operatörü doldurunca yeniden hibe veriyor \(bu günlük sınır değil\)/);
+  assert.equal(claimsOf(w).length, 1, "a plain claim does not keep asking an empty faucet");
+  assert.equal(journalOf().faucet.nonce, claimsOf(w)[0][1], "the request is kept");
+
+  answers.push(EMPTY, EMPTY, EMPTY, { success: true, outcome: "accepted", amount: 30, txHash: "0xok" });
+  const start = w.clock.ms;
+  const patient = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "60"]);
+  assert.match(patient.out, /Faucet'in kasası boş \(FLOP operatörü dolduracak\); aynı talep 10 dk sonra yeniden gönderilecek, iki kez ödenmez/);
+  assert.equal((patient.out.match(/Faucet'in kasası boş \(/g) ?? []).length, 1, "one line per half hour");
+  assert.match(patient.out, /Faucet kabul etti: 30 FLOP \(işlem 0xok\)/);
+  assert.equal(new Set(claimsOf(w).map((c) => c[1])).size, 1, "the same request every time");
+  assert.equal(w.clock.ms - start, 3 * 600e3);
+  assert.equal(journalOf().faucet, null);
+});
+
+const IP_CAP = { success: false, outcome: "refused", status: 429, reason: "ip_daily_budget", error: "Faucet request failed: HTTP 429 - ip_daily_budget", retryAfterSeconds: 5400 };
+
+test("claim: an IP at its 3 grants a day says when the slot frees; --retry-minutes waits for it with the same request", async () => {
+  const answers = [IP_CAP];
+  const w = world({ faucet: answers });
+  const plain = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(plain.out, /Bu internet bağlantısı \(IP\) 24 saatte 3 hibe sınırına ulaştı \(aynı bağlantıdaki tüm cüzdanlar sayılır\)\. İlk hak .+ civarı açılır/);
+  assert.doesNotMatch(plain.out, /çok sık istek/);
+  assert.equal(claimsOf(w).length, 1);
+
+  answers.push(IP_CAP, { success: true, outcome: "accepted", amount: 12, txHash: "0xok" });
+  const start = w.clock.ms;
+  const patient = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "120"]);
+  assert.match(patient.out, /ilk hak .+ civarı açılıyor\. O zamana kadar bekleyip aynı talebi göndereceğim/);
+  assert.match(patient.out, /Faucet kabul etti: 12 FLOP/);
+  assert.equal(w.clock.ms - start, (5400 + 5) * 1000);
+  assert.equal(new Set(claimsOf(w).map((c) => c[1])).size, 1);
+
+  answers.push({ ...IP_CAP, retryAfterSeconds: undefined });
+  const unknown = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(unknown.out, /Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene/);
+});
+
+test("spend: a miner that never acknowledged is skipped by later runs for 6 hours", async () => {
+  const w = world({ sessions: ["refundedBySdk"] });
+  const first = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.match(first.out, /miner08\.95-216-35-23\.sslip\.io kanalı onaylamadı; 6 saat boyunca seçilmeyecek\./);
+  const miners = () => w.calls.filter((c) => c[0] === "session").map((c) => c[1]);
+  assert.deepEqual(miners(), [GOOD.address]);
+
+  const second = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.match(second.out, /Son 6 saatte kanal onaylamayan 1 miner atlanıyor\./);
+  assert.notEqual(miners()[1], GOOD.address);
+  assert.match(second.out, /\[1\] Tamam ✓/);
+
+  w.clock.ms += 6 * 3600e3 + 1000;
+  const third = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.doesNotMatch(third.out, /onaylamayan/);
+  assert.equal(miners()[2], GOOD.address);
+});
+
+test("spend: an open refunded for another reason does not cool the miner down", async () => {
+  const w = world({ sessions: ["refused402"] });
+  const { out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.doesNotMatch(out, /onaylamadı/);
+});
+
+test("spend: a network outage while escrow waits for its refund is waited out, and the refund goes out", async () => {
+  const w = world({ sessions: ["stuck"] });
+  const getHead = w.api.rpc.chain.getFinalizedHead;
+  let outageUntil = null;
+  w.api.rpc.chain.getFinalizedHead = async () => {
+    if (outageUntil !== null && w.clock.ms < outageUntil) throw new Error("WebSocket is not connected");
+    return getHead();
+  };
+  const runSession = w.deps.sdk.runDirectSession;
+  w.deps.sdk = { ...w.deps.sdk, runDirectSession: async (o) => {
+    try {
+      return await runSession(o);
+    } finally {
+      outageUntil = w.clock.ms + 40 * 60e3; // 40 minutes without the network, longer than the old 15
+    }
+  } };
+  const { code, out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.equal(code, 0, out);
+  assert.match(out, /Ağ hatası: WebSocket is not connected \(tekrar denenecek\)/);
+  assert.match(out, /İade edildi: 0\.0500 FLOP \(işlem 0xrefund\)/);
+  assert.doesNotMatch(out, /İade daha sonra/);
+  assert.deepEqual(journalOf().channels.map((c) => c.status), ["refunded"]);
+});
+
+test("the polkadot client's connection noise becomes one short note; KFA_DEBUG shows it as it is", async () => {
+  const w = world();
+  const account = w.api.query.system.account;
+  w.api.query.system.account = async (...a) => {
+    console.error("2026-12-15 21:25:14", "         API-WS:", "disconnected from wss://testnet.flop.network: 1006:: Abnormal Closure");
+    console.error("2026-12-15 21:25:14", "       RPC-CORE:", "getFinalizedHead(): BlockHash:: WebSocket is not connected\nFailed WS Request: {\"method\":\"chain_getFinalizedHead\",\"params\":[]}");
+    console.warn("2026-12-15 21:25:16", "         API-WS:", "disconnected from wss://testnet.flop.network: 1006:: Abnormal Closure");
+    return account(...a);
+  };
+  const quiet = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(quiet.code, 0, quiet.out);
+  assert.doesNotMatch(quiet.out, /API-WS|RPC-CORE|Failed WS Request/);
+  assert.equal((quiet.out.match(/FLOP ağıyla bağlantı koptu; araç kendisi yeniden bağlanıyor/g) ?? []).length, 1);
+  process.env.KFA_DEBUG = "1";
+  try {
+    const raw = await run(w, ["status", "--keystore", keystore]);
+    assert.match(raw.out, /API-WS: disconnected from/);
+  } finally {
+    delete process.env.KFA_DEBUG;
+  }
 });
