@@ -262,19 +262,27 @@ export function cleanReply(text) {
 }
 
 export const PROMPTS = {
+  // Since runtime 1014057 (16 Dec; announced 17 Dec) an agent's vouchers follow the compute it buys (processed G_n × a fixed price,
+  // capped at what it paid), not the payment: real questions that need a thorough answer, kept short themselves.
   tr: [
-    "Güneş paneli elektriği nasıl üretir? Kısaca anlat.",
-    "Blokzincir nedir? İki cümleyle açıkla.",
-    "Yapay zeka ajanı ne demek? Kısaca anlat.",
-    "Verimli çalışmak için üç kısa öneri ver.",
-    "GPU ile CPU arasındaki farkı tek cümleyle açıkla.",
+    "Güneş panelleri elektriği nasıl üretir? Çalışma ilkesini, verimi etkileyen etkenleri, panel türlerini ve evde kullanırken dikkat edilecekleri ayrıntılı anlat.",
+    "Blokzincir nasıl çalışır? Blokları, hash'i, mutabakat yöntemlerini, avantajlarını ve sınırlarını örneklerle ayrıntılı açıkla.",
+    "Yapay zeka ajanı nedir? Nasıl karar verir, hangi araçları kullanır, nerelerde işe yarar ve riskleri nelerdir? Ayrıntılı anlat.",
+    "Verimli çalışmak için uygulanabilir on öneri ver ve her birini kısa bir örnekle açıkla.",
+    "GPU ile CPU'yu mimari, paralellik, kullanım alanları ve yapay zeka iş yükleri açısından ayrıntılı karşılaştır.",
+    "İnternet bir web sayfasını nasıl getirir? DNS, TCP/IP, HTTPS ve tarayıcının adımlarını sırayla ayrıntılı açıkla.",
+    "Bir mobil uygulama fikrini hayata geçirmenin adımlarını araştırma, tasarım, geliştirme, test ve yayın olarak ayrıntılı anlat.",
+    "İklim değişikliğinin nedenlerini, etkilerini ve bireylerin alabileceği önlemleri ayrıntılı anlat.",
   ],
   en: [
-    "How does a solar panel make electricity? Explain briefly.",
-    "What is a blockchain? Explain in two sentences.",
-    "What is an AI agent? Explain briefly.",
-    "Give three short tips for focused work.",
-    "Explain the difference between a GPU and a CPU in one sentence.",
+    "How do solar panels make electricity? Explain the working principle, what affects efficiency, the panel types and what to watch for at home, in detail.",
+    "How does a blockchain work? Explain blocks, hashes, consensus methods, advantages and limits in detail, with examples.",
+    "What is an AI agent? How does it decide, which tools does it use, where is it useful and what are the risks? Explain in detail.",
+    "Give ten practical tips for focused work and explain each with a short example.",
+    "Compare GPUs and CPUs in detail: architecture, parallelism, uses and AI workloads.",
+    "How does the internet fetch a web page? Explain DNS, TCP/IP, HTTPS and the browser's steps in order, in detail.",
+    "Explain in detail the steps to turn a mobile app idea into a product: research, design, development, testing and launch.",
+    "Explain the causes and effects of climate change and what individuals can do, in detail.",
   ],
 };
 
@@ -286,7 +294,7 @@ Kullanım: node kfa.mjs <komut> [seçenekler]
 Komutlar:
   miners   Miner'ları kontrol edip sıralar (para harcamaz, cüzdan gerekmez)
   status   Bakiye, kayıt defteri ve bekleyen kanallar
-  claim    Faucet'ten agent hibesi ister (ilk seferde 1 FLOP; sonra son hibeden beri ödediğinin 2 katı, en az 10 FLOP; arada ödemesi kesinleşmiş bir oturum gerekir)
+  claim    Faucet'ten agent hibesi ister (ilk seferde başlangıç hibesi; sonra son hibeden beri ödediğinin 2 katı, en az 10 FLOP; arada ödemesi kesinleşmiş bir oturum gerekir)
   spend    En uygun miner'la ödemeli oturumlar açar; takılan kanalı kendisi iade eder
   recover  Bekleyen kanalları kontrol eder; süresi dolanı iade eder
 
@@ -297,8 +305,8 @@ Seçenekler:
   --max-per-session <FLOP>  oturum başına en çok; miner'ın istediği tutar bunu aşarsa atlanır (varsayılan 0.5; en az --per-session kadar)
   --sessions <n>            spend: en çok oturum (varsayılan 10)
   --model <slug>            yalnız bu modeli sunan miner'lar (ör. qwen/qwen3-8b)
-  --prompt "<metin>"        spend: sabit soru (yoksa kısa sorular sırayla)
-  --max-tokens <n>          spend: yanıt uzunluğu (varsayılan 128)
+  --prompt "<metin>"        spend: sabit soru (yoksa ayrıntılı yanıt isteyen sorular sırayla)
+  --max-tokens <n>          spend: yanıt uzunluğu; uzun yanıt daha çok hesaplama, daha çok voucher (varsayılan 2048)
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
@@ -347,7 +355,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     feeAboveYes: "--yes ile çalışırken araç 50 katın üstünde harcamaz. Yine de harcamak için komutun sonuna --max-fee-multiplier {max} ekle.",
     sessionStart: "[{n}] {host} · {model} · ödeme {escrow} FLOP\n     Soru: {prompt}",
     heartbeat: "     … {min} dk; kanal: {state} (blok {block})",
-    sessionOk: "[{n}] Tamam ✓ ödeme kesinleşti (miner'a {paid} FLOP). Kanal {channel}",
+    sessionOk: "[{n}] Tamam ✓ ödeme kesinleşti (miner'a {paid} FLOP; işlenen hesaplama {gn} G_n, voucher ≈ {voucher}). Kanal {channel}",
     sessionPosted: "[{n}] Yanıt doğrulandı; ödeme itiraz süresinde (blok {until}). Sonra: recover --wait",
     reply: "     Yanıt: {reply}",
     sessionFail: "[{n}] Oturum olmadı: {error}",
@@ -394,7 +402,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     keepAwake: "     Mac bu deneme bitene kadar uykuya geçmeyecek; kapağı kapatma.",
     spendNotFinal: "Dikkat: {n} oturumun ödemesi henüz kesinleşmedi (itiraz süresi sürüyor). Faucet'in 10 FLOP'u kesinleşmiş ödeme ister; süre dolunca bir sonraki claim ya da spend bunu kendisi kesinleştirir (hemen beklemek için: recover --wait).",
     needFinalSpend: "Faucet hibe vermedi: son hibeden sonra bağımsız miner'lara en az 0,425 FLOP kesinleşmiş ödeme görünmüyor. Önce spend ile bir oturum tamamla (yarım kalan varsa recover --wait), birkaç dakika sonra claim'i yeniden çalıştır.",
-    walletCap: "Bu cüzdan 24 saatlik sınırına ulaştı (24 saatte en çok 1000 FLOP). Bir sonraki talep: {at} (bilgisayarının saatiyle).",
+    walletCap: "Bu cüzdan faucet'in 24 saatlik hibe sınırına ulaştı. Bir sonraki talep: {at} (bilgisayarının saatiyle).",
     faucetDailyCap: "Faucet'in herkes için ortak günlük sınırı doldu; hiçbir şey ödenmedi. {at} sonrasında claim'i yeniden çalıştır (bilgisayarının saatiyle); araç aynı talebi gönderir.",
     faucetBlocked: "Faucet'in önündeki Cloudflare bu bağlantıyı engelledi ({detail}); talep faucet'e ulaşmadı. Tekrar tekrar denemek işe yaramaz: birkaç saat sonra bir kez dene; sürerse FLOP'un düzeltmesi gerekir (flop-labs/network #2203).",
     locale: "tr-TR",
@@ -410,6 +418,10 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     ipCapLater: "Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı (aynı bağlantıdaki tüm cüzdanlar sayılır). Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene. Aynı talep saklandı.",
     minerCooledDown: "     {host} kanalı onaylamadı; 6 saat boyunca seçilmeyecek.",
     minersCooling: "Son 6 saatte kanal onaylamayan {n} miner atlanıyor.",
+    walletBusy: "Bu cüzdanla başka bir kfa komutu çalışıyor ({command}, PID {pid}). İkisi aynı anda kayıt defterine yazarsa kayıtlar silinebilir; o komut bitince yeniden çalıştır (ya da önce o pencerede Ctrl+C).",
+    walletBusyStatus: "Not: bu cüzdanla şu an başka bir komut çalışıyor ({command}, PID {pid}); bilgiler yalnız okunuyor.",
+    claimLanded: "Hibe cüzdana geldi: +{amount} FLOP (talep sıradaydı; faucet'in cevabı beklenmeden bakiyeden görüldü).",
+    claimAlreadyPaid: "Bu talebin hibesi daha önce gelmiş (bakiye değişmedi); son harcama için yeni bir talep gönderiliyor...",
     rpcLost: "FLOP ağıyla bağlantı uzun süredir yok ({rpc}). Ağ düzelince komutu yeniden çalıştır; yarım kalan kanal varsa önce recover --wait.",
     badFeeCeiling: "--max-fee-multiplier için 1 ile {max} arasında bir sayı yaz, ör. 100 (yazılan: \"{value}\").",
     feeCapHint: "Yine de harcamak istersen komutun sonuna --max-fee-multiplier {max} ekle; ücret şu an oturum başına ~{session} FLOP (ödemeye ek).",
@@ -421,6 +433,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimUnknown: "Faucet sonucu belirsiz ({detail}). Aynı istek (nonce {nonce}) bir sonraki claim'de tekrar gönderilir; birkaç saat sonra claim'i yeniden çalıştır.",
     tooManyFails: "Üst üste {n} oturum olmadı; durduruluyor.",
     summary: "Özet: {ok} oturum tamam, {fail} olmadı. Harcanan: {spent} FLOP. Ağ ücretleri: ~{fees} FLOP. Bakiye: {before} → {after} FLOP.",
+    summaryCompute: "İşlenen hesaplama: {gn} G_n, voucher ≈ {voucher}. Voucher işlenen hesaplamaya göre yazılır, ödediğin tutara göre değil (16 Aralık'taki ağ yükseltmesinden beri); faucet hibesi ise ödemenin 2 katı.",
     recoverNone: "Bekleyen kanal yok.",
     recoverRow: "{channel} ({status}): {action}",
     recoverDryRun: "     Gönderilebilir. Göndermek için: --send",
@@ -491,7 +504,7 @@ Usage: node kfa.mjs <command> [options]
 Commands:
   miners   Check and rank miners (spends nothing, no wallet needed)
   status   Balance, journal and pending channels
-  claim    Ask the faucet for the agent grant (1 FLOP first; then twice what you paid since the last grant, at least 10 FLOP; a settled session in between)
+  claim    Ask the faucet for the agent grant (the starter grant first; then twice what you paid since the last grant, at least 10 FLOP; a settled session in between)
   spend    Open paid sessions with the best miner; refunds a stuck channel by itself
   recover  Check pending channels; refund the expired ones
 
@@ -502,8 +515,8 @@ Options:
   --max-per-session <FLOP>  most per session; a miner asking more is skipped (default 0.5, at least --per-session)
   --sessions <n>            spend: most sessions (default 10)
   --model <slug>            only miners serving this model (e.g. qwen/qwen3-8b)
-  --prompt "<text>"         spend: fixed prompt (otherwise short prompts rotate)
-  --max-tokens <n>          spend: reply length (default 128)
+  --prompt "<text>"         spend: fixed prompt (otherwise prompts asking for a detailed answer rotate)
+  --max-tokens <n>          spend: reply length; a longer reply is more compute, more vouchers (default 2048)
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
@@ -552,7 +565,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     feeAboveYes: "With --yes the tool does not spend above 50x. To spend anyway, add --max-fee-multiplier {max} to the command.",
     sessionStart: "[{n}] {host} · {model} · paying {escrow} FLOP\n     Prompt: {prompt}",
     heartbeat: "     … {min} min; channel: {state} (block {block})",
-    sessionOk: "[{n}] Done ✓ payment settled ({paid} FLOP to the miner). Channel {channel}",
+    sessionOk: "[{n}] Done ✓ payment settled ({paid} FLOP to the miner; compute processed {gn} G_n, vouchers ≈ {voucher}). Channel {channel}",
     sessionPosted: "[{n}] Reply verified; payment is in its challenge window (block {until}). Then: recover --wait",
     reply: "     Reply: {reply}",
     sessionFail: "[{n}] Session failed: {error}",
@@ -599,7 +612,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     keepAwake: "     The Mac will not sleep until this finishes; keep the lid open.",
     spendNotFinal: "Note: {n} session payment(s) are not final yet (the challenge window is still open). The faucet's 10 FLOP needs a settled payment; when the window ends, the next claim or spend finalizes it by itself (to wait now: recover --wait).",
     needFinalSpend: "No grant: the faucet sees less than 0.425 FLOP of settled payments to independent miners since your last grant. Finish a session with spend first (recover --wait for a half-done one), then run claim again in a few minutes.",
-    walletCap: "This wallet has reached its 24-hour limit (at most 1000 FLOP in 24 hours). Next claim: {at} (your computer's clock).",
+    walletCap: "This wallet has reached the faucet's 24-hour grant limit. Next claim: {at} (your computer's clock).",
     faucetDailyCap: "The faucet's shared daily limit is used up; nothing was paid. Run claim again after {at} (your computer's clock); the tool sends the same request.",
     faucetBlocked: "Cloudflare in front of the faucet blocked this connection ({detail}); the claim did not reach the faucet. Retrying does not help: try once a few hours later; if it persists, FLOP has to fix it (flop-labs/network #2203).",
     locale: "en-GB",
@@ -615,6 +628,10 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     ipCapLater: "This connection (IP) reached its limit of 3 grants per 24 hours (every wallet on the connection counts). Run claim again in a few hours, or wait with --retry-minutes. The same request is kept.",
     minerCooledDown: "     {host} did not acknowledge the channel; it is skipped for 6 hours.",
     minersCooling: "Skipping {n} miner(s) that did not acknowledge a channel in the last 6 hours.",
+    walletBusy: "Another kfa command is running with this wallet ({command}, PID {pid}). If both write the journal at once, records can be lost; run this again once it ends (or press Ctrl+C in that window first).",
+    walletBusyStatus: "Note: another command is running with this wallet right now ({command}, PID {pid}); this only reads.",
+    claimLanded: "The grant reached this wallet: +{amount} FLOP (the claim was queued; seen in the balance without waiting for the faucet's answer).",
+    claimAlreadyPaid: "This request's grant arrived earlier (the balance did not change); sending a new request for the latest spending...",
     rpcLost: "No connection to the FLOP network for a long time ({rpc}). Run the command again once it is back; for a half-done channel run recover --wait first.",
     badFeeCeiling: "--max-fee-multiplier needs a number from 1 to {max}, e.g. 100 (given: \"{value}\").",
     feeCapHint: "To spend anyway, add --max-fee-multiplier {max} to the command; fees are now ~{session} FLOP per session (on top of the payment).",
@@ -626,6 +643,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimUnknown: "Faucet outcome unknown ({detail}). The same request (nonce {nonce}) is sent again on the next claim; run claim again in a few hours.",
     tooManyFails: "{n} failed sessions in a row; stopping.",
     summary: "Summary: {ok} sessions done, {fail} failed. Spent: {spent} FLOP. Network fees: ~{fees} FLOP. Balance: {before} → {after} FLOP.",
+    summaryCompute: "Compute processed: {gn} G_n, vouchers ≈ {voucher}. Vouchers follow the compute processed, not the amount paid (since the network upgrade of 16 December); the faucet grant is twice the payment.",
     recoverNone: "No pending channel.",
     recoverRow: "{channel} ({status}): {action}",
     recoverDryRun: "     Ready to submit. To submit: --send",

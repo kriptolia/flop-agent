@@ -4,7 +4,7 @@
 // miner, pays it through a direct compute channel with the official @flop-labs/sdk, journals every
 // channel before it is submitted, and refunds (or finalizes) channels that get stuck.
 // Commands: miners | status | claim | spend | recover. See README.md.
-import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +21,7 @@ import {
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.19";
+export const VERSION = "0.1.20";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -58,6 +58,9 @@ const REFUND_RPC_RETRY_MS = 60 * 60e3;
 // A miner that never acknowledged a force-open is skipped by later runs for this long (FLOPScan does not list a
 // channel that was never acknowledged, so its refund ratio does not show it).
 const MINER_COOLDOWN_MS = 6 * 3600e3;
+// A queued claim whose later answers are "capacity full" never says it was paid; a balance this much higher than at the
+// start shows the grant arrived (the faucet pays at least 2 FLOP within the daily allowance).
+const GRANT_SEEN_RAW = parseFlop("1.9");
 // The SDK (0.17.2) sends async claims when the faucet offers them and follows the receipt for at most this long per
 // call; a claim still queued after that is asked again with the same signed request (same answer, never paid twice).
 const CLAIM_TIMEOUT_MS = 120000;
@@ -77,6 +80,9 @@ const MAX_FINALITY_LAG = 30n;
 const PENDING = ["prepared", "failed", "settling"];
 const RECOVERY_CALLS = ["timeout", "expireForceOpen", "finalize"];
 const DEFAULT_PRICE = { flopPerGn: parseFlop("0.00000002"), gnPerToken: 30n };
+// Since runtime 1014057 (17 Dec) an agent earns vouchers for the compute it buys: processed G_n × this fixed price,
+// capped at what it paid (seen on chain: 2,809 G_n → 0.00005618 vouchers for a 3 FLOP session).
+const VOUCHER_PRICE_PER_GN = DEFAULT_PRICE.flopPerGn;
 // New-version notice: the package.json on GitHub main, read at most once every 6 hours (KFA_NO_UPDATE_CHECK=1 or
 // --no-github turn it off).
 const UPDATE_URL = "https://api.github.com/repos/kriptolia/flop-agent/contents/package.json?ref=main";
@@ -1027,10 +1033,12 @@ function claimPace(kind, r) {
   return Math.max(CLAIM_SPACING_SECONDS, Number.isFinite(after) ? after : 0);
 }
 
-async function claimGrant(pair, journal, t, retryMinutes = 0) {
+async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = null) {
   // A saved nonce belongs to a claim with no final answer yet (unknown, or queued at the faucet): it is repeated as it
   // is, with its saved signature, and the faucet answers it again without paying twice.
-  let nonce = journal.data.faucet?.nonce ?? nextClaimNonce(deps.now());
+  // A new nonce is always above the last one this wallet sent (the faucet wants each claim's nonce above the previous).
+  const lastSent = /^\d+$/.test(String(journal.data.lastClaimNonce ?? "")) ? BigInt(journal.data.lastClaimNonce) : 0n;
+  let nonce = journal.data.faucet?.nonce ?? nextClaimNonce(deps.now(), lastSent);
   let raised = false;
   let queued = false; // the faucet took this nonce: it stays until a final answer
   let attempt = 1;
@@ -1040,6 +1048,11 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
   const deadline = deps.now() + retryMinutes * 60e3;
   let noted = -Infinity;
   let emptyNoted = -Infinity;
+  // A request the faucet may already hold (queued now, or saved by an earlier run) can be paid while its later answers
+  // only say "capacity full": the balance shows it.
+  const startedWithSaved = journal.data.faucet !== null && journal.data.faucet !== undefined;
+  const startBalance = balanceProbe === null ? null : await balanceProbe();
+  let landed = null;
   log(patient ? t("claimingPatient", { min: retryMinutes }) : t("claiming"));
   if (patient && deps.keepAwake() === true) log(t("keepAwake"));
   // One signature per nonce, kept with it in the journal: a repeat sends the same signed bytes.
@@ -1063,6 +1076,13 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
       kind = claimKind(r);
       if (kind === "ok") break;
       if (kind === "queued") queued = true;
+      if ((queued || startedWithSaved) && startBalance !== null) {
+        const now = await balanceProbe();
+        if (now !== null && now - startBalance >= GRANT_SEEN_RAW) {
+          landed = now - startBalance;
+          break;
+        }
+      }
       if (kind === "failed") queued = false; // the queued claim's final answer: unpaid
       if (isNonceReused(r) && raised === false && queued === false) {
         // The faucet wants a nonce above the address's previous one (DID Studio signs nanosecond nonces).
@@ -1128,12 +1148,18 @@ async function claimGrant(pair, journal, t, retryMinutes = 0) {
     globalThis.fetch = realFetch;
   }
   const forget = () => {
+    journal.data.lastClaimNonce = String(nonce);
     journal.data.faucet = null; // a final answer: the next claim signs a new nonce
     journal.save();
   };
   if (kind === "ok") {
     forget();
     log(t("claimOk", { amount: r.amount ?? "?", tx: r.txHash ?? "?" }));
+    return true;
+  }
+  if (landed !== null) {
+    forget(); // paid: the next claim signs a new nonce
+    log(t("claimLanded", { amount: formatFlop(landed, 4) }));
     return true;
   }
   if (queued) {
@@ -1214,7 +1240,7 @@ function settings(opts, t) {
     // already said so; before 0.1.19 the default 0.5 cap then left every miner out).
     maxPerSession: maxBig(perSession, amount("max-per-session", "0.5")),
     sessions: whole("sessions", 10),
-    maxTokens: whole("max-tokens", 128),
+    maxTokens: whole("max-tokens", 2048),
     pauseSeconds: whole("pause", 10),
     model: typeof opts.model === "string" ? opts.model : undefined,
     allowUnproven: opts["allow-unproven"] === true,
@@ -1263,23 +1289,74 @@ async function cmdMiners(opts, t) {
   }
 }
 
-async function withWallet(opts, t, fn) {
-  const pair = await loadWallet(opts.keystore, t);
-  log(t("connecting", { rpc: opts.rpc }));
-  const client = await connectSigner(opts.rpc, pair, t);
+const lockFile = (address) => join(stateDir(), `lock-${address}.json`);
+const pidAlive = (pid) => {
   try {
-    const journal = openJournal(pair.address);
-    log(t("wallet", { address: pair.address }));
-    return await fn(client, pair, journal);
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+};
+
+/** The command and process holding this wallet's lock, when that process is still running; else null. */
+function lockHolder(address) {
+  try {
+    const held = JSON.parse(readFileSync(lockFile(address), "utf8"));
+    return held.pid !== process.pid && Number.isInteger(held.pid) && pidAlive(held.pid) ? held : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One writing command per wallet at a time: the journal is read once and written whole, so a claim and a spend run
+ * side by side would overwrite each other's records. A lock left by a run that ended is taken over.
+ */
+function lockWallet(address, command, t) {
+  const held = lockHolder(address);
+  if (held !== null) throw Object.assign(new Error(t("walletBusy", { command: held.command ?? "?", pid: held.pid })), { code: "WALLET_BUSY" });
+  const file = lockFile(address);
+  mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify({ pid: process.pid, command, at: isoNow() }), { mode: 0o600 });
+  const release = () => {
+    try {
+      if (JSON.parse(readFileSync(file, "utf8")).pid === process.pid) unlinkSync(file);
+    } catch {
+      // Already gone.
+    }
+  };
+  process.once("exit", release);
+  return () => {
+    process.removeListener("exit", release);
+    release();
+  };
+}
+
+async function withWallet(opts, t, fn, command = null) {
+  const pair = await loadWallet(opts.keystore, t);
+  const unlock = command === null ? () => {} : lockWallet(pair.address, command, t);
+  try {
+    log(t("connecting", { rpc: opts.rpc }));
+    const client = await connectSigner(opts.rpc, pair, t);
+    try {
+      const journal = openJournal(pair.address);
+      log(t("wallet", { address: pair.address }));
+      return await fn(client, pair, journal);
+    } finally {
+      await client.disconnect();
+    }
   } finally {
-    await client.disconnect();
+    unlock();
   }
 }
 
 async function cmdStatus(opts, t) {
   await withWallet(opts, t, async (client, pair, journal) => {
     log(t("balance", { free: formatFlop(await rpcRetry(() => freeBalance(client.api, pair.address), t)) }));
-    await recheckUnclear(journal, t);
+    const busy = lockHolder(pair.address);
+    if (busy !== null) log(t("walletBusyStatus", { command: busy.command ?? "?", pid: busy.pid }));
+    else await recheckUnclear(journal, t);
     const s = journalSummary(journal);
     log(t("journal", { settled: s.settled, spent: formatFlop(s.spent), open: s.open }));
     if (s.settling > 0) log(t("spendNotFinal", { n: s.settling }));
@@ -1311,11 +1388,25 @@ async function cmdClaim(opts, t) {
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
     const before = await rpcRetry(() => freeBalance(client.api, pair.address), t);
-    if (await claimGrant(pair, journal, t, retryMinutes)) {
-      await deps.sdk.waitForAvailableBalance(client.api, pair.address, Number(formatFlop(before)) + 0.5, 120000).catch(() => false);
+    const probe = async () => {
+      try {
+        return await freeBalance(client.api, pair.address);
+      } catch {
+        return null;
+      }
+    };
+    const arrived = () => deps.sdk.waitForAvailableBalance(client.api, pair.address, Number(formatFlop(before)) + 0.5, 120000).catch(() => false);
+    // A request saved by an earlier run may have been paid back then: the faucet then answers "accepted" again for the
+    // old grant and nothing arrives. In that case a new request (new nonce) asks for the latest spending.
+    const startedWithSaved = journal.data.faucet !== null && journal.data.faucet !== undefined;
+    if (await claimGrant(pair, journal, t, retryMinutes, probe)) {
+      if (await arrived() === false && startedWithSaved) {
+        log(t("claimAlreadyPaid"));
+        if (await claimGrant(pair, journal, t, retryMinutes, probe)) await arrived();
+      }
     }
     log(t("balance", { free: formatFlop(await rpcRetry(() => freeBalance(client.api, pair.address), t)) }));
-  });
+  }, "claim");
 }
 
 async function cmdRecover(opts, t) {
@@ -1335,7 +1426,7 @@ async function cmdRecover(opts, t) {
       log(t("recoverRow", { channel: entry.channelId, status: entry.status, action: actionText(t, plan) }));
       if (opts.send !== true && RECOVERY_CALLS.includes(plan.action)) log(t("recoverDryRun"));
     }
-  });
+  }, "recover");
 }
 
 /** Run one session; resolves with the SDK result, or rejects with the SDK error or a stall. */
@@ -1453,6 +1544,8 @@ async function cmdSpend(opts, t, lang) {
     let settled = 0;
     let failed = 0;
     let failStreak = 0;
+    let computeGn = 0n; // processed compute of this run's settled sessions: what vouchers follow
+    let computeVouchers = 0n;
     let idleRounds = 0;
     let firstRound = true;
     for (let n = 1; n <= s.sessions;) {
@@ -1527,9 +1620,19 @@ async function cmdSpend(opts, t, lang) {
           entry.status = "settled";
           entry.minerPaid = result.settlement.minerPaid.toString();
           entry.cooperative = result.settlement.cooperative === true;
+          const gn = typeof result.settlement.aggregateGn === "bigint" ? result.settlement.aggregateGn : null;
+          const vouchers = gn === null ? null : minBig(gn * VOUCHER_PRICE_PER_GN, chosen.escrow);
+          if (gn !== null) {
+            entry.aggregateGn = gn.toString();
+            computeGn += gn;
+            computeVouchers += vouchers;
+          }
           delete entry.intent;
           journal.upsert(entry);
-          log(t("sessionOk", { n, paid: formatFlop(result.settlement.minerPaid, 4), channel: entry.channelId }));
+          log(t("sessionOk", {
+            n, paid: formatFlop(result.settlement.minerPaid, 4), channel: entry.channelId,
+            gn: gn === null ? "?" : gn.toString(), voucher: vouchers === null ? "?" : formatFlop(vouchers, 6),
+          }));
         } else {
           entry.status = "settling";
           entry.challengeEnd = result.settlement.challengeEnd.toString();
@@ -1610,9 +1713,10 @@ async function cmdSpend(opts, t, lang) {
     log(t("summary", {
       ok: settled, fail: failed, spent: formatFlop(spent, 4), fees: formatFlop(feesPaid, 4), before: formatFlop(startBalance, 4), after: formatFlop(endBalance, 4),
     }));
+    if (computeGn > 0n) log(t("summaryCompute", { gn: computeGn.toString(), voucher: formatFlop(computeVouchers, 6) }));
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
-  });
+  }, "spend");
 }
 
 // ---------- main ----------

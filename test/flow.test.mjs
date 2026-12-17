@@ -1,7 +1,7 @@
 // End-to-end flows of kfa.mjs against a simulated chain, explorer, miners and SDK (no network).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -363,7 +363,8 @@ test("spend: pays the best miner until the budget is used, journals without secr
     assert.equal(s[2], parseFlop("0.05"));
     assert.match(s[3], / \/no_think$/);
   }
-  assert.match(out, /\[1\] Tamam ✓ ödeme kesinleşti \(miner'a 0\.0425 FLOP\)/);
+  assert.match(out, /\[1\] Tamam ✓ ödeme kesinleşti \(miner'a 0\.0425 FLOP; işlenen hesaplama 2315 G_n, voucher ≈ 0\.000046\)/);
+  assert.match(out, /İşlenen hesaplama: 4630 G_n, voucher ≈ 0\.000092\. Voucher işlenen hesaplamaya göre yazılır/);
   assert.match(out, /Yanıt: Blokzincir, kayıtları bloklar halinde tutan ortak bir defterdir\./);
   assert.match(out, /Bütçe doldu: 0\.1000 \/ 0\.1000 FLOP\./);
   assert.match(out, /Özet: 2 oturum tamam, 0 olmadı\. Harcanan: 0\.1000 FLOP\./);
@@ -927,7 +928,7 @@ test("claim: the faucet's own refusals stop at once and say why, even when they 
   const walletCap = { success: false, outcome: "refused", status: 429, reason: "agent_daily_cap", error: "Faucet request failed: HTTP 429 - This wallet already claimed in the last 24 hours", retryAfterSeconds: 43200, nextEligibleAt: at };
   const w = world({ faucet: [walletCap, walletCap] });
   const one = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "120"]);
-  assert.ok(one.out.includes(`Bu cüzdan 24 saatlik sınırına ulaştı (24 saatte en çok 1000 FLOP). Bir sonraki talep: ${local(at, "tr-TR")}`), one.out);
+  assert.ok(one.out.includes(`Bu cüzdan faucet'in 24 saatlik hibe sınırına ulaştı. Bir sonraki talep: ${local(at, "tr-TR")}`), one.out);
   assert.doesNotMatch(one.out, /çok sık istek/);
   assert.equal(w.calls.filter((c) => c[0] === "claim").length, 1, "no retry into the wallet's own cap");
   assert.equal(journalOf().faucet, null);
@@ -1317,4 +1318,92 @@ test("the polkadot client's connection noise becomes one short note; KFA_DEBUG s
   } finally {
     delete process.env.KFA_DEBUG;
   }
+});
+
+// ---------- 0.1.20 ----------
+
+test("spend asks for a thorough reply by default: 2048 tokens and a question that needs a detailed answer", async () => {
+  const w = world();
+  const seen = [];
+  const runDirect = w.deps.sdk.runDirectSession;
+  w.deps.sdk = { ...w.deps.sdk, runDirectSession: async (o) => {
+    seen.push({ maxTokens: o.maxTokens, prompt: o.prompt });
+    return runDirect(o);
+  } };
+  const { code, out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "2", "--budget", "0.1"]);
+  assert.equal(code, 0, out);
+  assert.equal(seen.length, 2);
+  assert.ok(seen.every((x) => x.maxTokens === 2048));
+  assert.ok(seen.every((x) => /ayrıntılı/i.test(x.prompt)), JSON.stringify(seen));
+  assert.notEqual(seen[0].prompt, seen[1].prompt, "the questions rotate");
+  assert.doesNotMatch(out, /uzun bir yanıt ister/);
+});
+
+test("a second command on the same wallet stops while another one runs; status only reads; a stale lock is taken over", async () => {
+  const w = world();
+  const lock = join(home, `lock-${agent.address}.json`);
+  writeFileSync(lock, JSON.stringify({ pid: process.ppid, command: "claim", at: "2026-12-17T10:00:00Z" }));
+  const busy = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.equal(busy.code, 1);
+  assert.ok(busy.out.includes(`Hata: Bu cüzdanla başka bir kfa komutu çalışıyor (claim, PID ${process.ppid}).`), busy.out);
+  assert.equal(w.calls.some((c) => c[0] === "session"), false);
+  const status = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(status.code, 0, status.out);
+  assert.match(status.out, /Not: bu cüzdanla şu an başka bir komut çalışıyor \(claim, PID \d+\); bilgiler yalnız okunuyor\./);
+
+  writeFileSync(lock, JSON.stringify({ pid: 4194999, command: "claim", at: "2026-12-17T10:00:00Z" }));
+  const stale = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.equal(stale.code, 0, stale.out);
+  assert.match(stale.out, /\[1\] Tamam ✓/);
+  assert.equal(existsSync(lock), false, "the lock goes when the command ends");
+});
+
+test("claim: a queued grant that lands while later answers say capacity full is seen in the balance", async () => {
+  const w = world({ faucet: [STILL_PENDING, CAPACITY_FULL, CAPACITY_FULL, CAPACITY_FULL] });
+  const claim = w.deps.sdk.claimTestnetAgentFunds;
+  let n = 0;
+  w.deps.sdk = { ...w.deps.sdk, claimTestnetAgentFunds: async (...a) => {
+    n++;
+    if (n === 2) w.chain.balance += parseFlop("10"); // the faucet pays the queued claim
+    return claim(...a);
+  } };
+  const { code, out } = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "30"]);
+  assert.equal(code, 0, out);
+  assert.match(out, /Hibe cüzdana geldi: \+10\.0000 FLOP \(talep sıradaydı/);
+  assert.doesNotMatch(out, /Talep faucet'in sırasında; hibe sırası gelince/);
+  assert.equal(claimsOf(w).length, 2, "it stops as soon as the grant shows");
+  assert.equal(journalOf().faucet, null);
+});
+
+test("claim: a saved request already paid in an earlier run makes way for a new request", async () => {
+  const w = world({ faucet: [{ success: false, outcome: "unknown", error: "timeout" }] });
+  const first = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(first.out, /Faucet sonucu belirsiz/);
+  const saved = journalOf().faucet.nonce;
+  // Meanwhile that request was paid (the balance already holds it): asked again, it answers "accepted" for the old grant.
+  const answers = [
+    { amount: 54, txHash: "0xold", pays: false },
+    { amount: 12, txHash: "0xnew", pays: true },
+  ];
+  const asked = [];
+  w.deps.sdk = {
+    ...w.deps.sdk,
+    claimTestnetAgentFunds: async (address, cfg) => {
+      await cfg.sign(new TextEncoder().encode(`claim ${cfg.nonce}`));
+      const r = answers.shift();
+      asked.push(cfg.nonce);
+      if (r.pays) w.chain.balance += parseFlop(String(r.amount));
+      return { success: true, outcome: "accepted", amount: r.amount, txHash: r.txHash, nonce: cfg.nonce };
+    },
+    waitForAvailableBalance: async (_api, _address, min) => Number(w.chain.balance) / 1e18 >= min,
+  };
+  const second = await run(w, ["claim", "--keystore", keystore]);
+  assert.equal(second.code, 0, second.out);
+  assert.match(second.out, /Faucet kabul etti: 54 FLOP \(işlem 0xold\)/);
+  assert.match(second.out, /Bu talebin hibesi daha önce gelmiş \(bakiye değişmedi\); son harcama için yeni bir talep gönderiliyor/);
+  assert.match(second.out, /Faucet kabul etti: 12 FLOP \(işlem 0xnew\)/);
+  assert.equal(asked.length, 2);
+  assert.equal(asked[0], saved, "the saved request first");
+  assert.notEqual(asked[1], saved, "then a new one");
+  assert.equal(journalOf().faucet, null);
 });
