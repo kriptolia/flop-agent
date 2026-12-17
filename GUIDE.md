@@ -1,7 +1,7 @@
 # Free FLOP Testnet Farming – Full Agent Guide
 
 KriptoliaTR · Earning on the FLOP testnet as an agent with Kriptolia FLOP Agent, end to end.
-Last updated: 17 December 2026 · tool version 0.1.20 · [Türkçe rehber](REHBER.md)
+Last updated: 17 December 2026 · tool version 0.1.21 · [Türkçe rehber](REHBER.md)
 
 ## What are we doing?
 
@@ -188,11 +188,13 @@ If you mistype something, the tool stops without spending anything and says what
 | `--max-per-session` | The most per session; a miner asking more is skipped (at least `--per-session`) | 3 (2.5 for the first session) |
 | `--budget` | The total paid to miners in this run | about two thirds of your balance |
 | `--sessions` | The most sessions to open | as the budget allows (e.g. 2–5) |
-| `--max-tokens` | Reply length (tokens); a longer reply is more compute, more vouchers | leave out (default 2048) |
+| `--input-tokens` | Length of the readings table sent in every session (tokens); most of the compute, so most of the vouchers, comes from it | leave out (default 16000, at most 30000) |
+| `--max-tokens` | Reply length (tokens) | leave out (default 1024) |
 | `--model` | Only miners serving this model (e.g. `qwen/qwen3-14b`); a bigger model is more compute per token | optional |
 | `--claim` | Asks the faucet by itself when the balance runs low (no value) | optional |
 | `--yes` | Starts without asking "Start?" (no value) | optional |
 | `--ignore-fees` | Spends even while network fees are high (no value) | leave out |
+| `--ignore-busy` | Starts even while the network is very busy, with most sessions ending in refunds (no value) | leave out |
 | `--lang en` | English output | use it |
 
 How they work together: the tool learns what each miner asks. If that is less than `--per-session`, it still pays `--per-session`; if it is more, it pays up to `--max-per-session`; a miner asking more than that is skipped. Leave out `--max-per-session`, or set it below `--per-session`, and the cap is `--per-session` (`--per-session 2` alone means sessions of 2 FLOP). It stops when `--budget` is used up or `--sessions` is reached.
@@ -231,9 +233,9 @@ Start without asking, and spend above 50x too (if you knowingly accept the fees)
 node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 2 --max-per-session 3 --budget 6 --sessions 3 --yes --max-fee-multiplier 100 --lang en
 ```
 
-- How are vouchers counted? Since the network upgrade of 16 December (announced by FLOP on 17 December), vouchers follow the compute processed: G_n processed × a fixed price (0.00000002), at most what you paid. Example: on the evening of 16 December, after the upgrade, a 3 FLOP session with a short reply processed 2,809 G_n and earned 0.000056 vouchers. A bigger payment does not raise vouchers; it only raises the faucet grant (twice the payment, at most 100 FLOP a day). What raises vouchers: more sessions, longer replies and bigger models (per token: 14B ~30, 8B ~17, 4B ~9 G_n). FLOP announced that earlier vouchers will be recalculated with this formula too. The tool shows the compute processed and the approximate vouchers for each session and in the summary.
+- How are vouchers counted? Since the network upgrade of 16 December (announced by FLOP on 17 December), vouchers follow the compute processed: G_n processed × a fixed price (0.00000002), at most what you paid. Example: on the evening of 16 December, after the upgrade, a 3 FLOP session with a short reply processed 2,809 G_n and earned 0.000056 vouchers. A bigger payment does not raise vouchers; it only raises the faucet grant (twice the payment, at most 100 FLOP a day). What raises vouchers: more sessions, long input and bigger models (per token: 14B ~30, 8B ~17, 4B ~9 G_n). A token the miner reads (input) counts as much compute as one it writes, and is processed much faster. FLOP announced that earlier vouchers will be recalculated with this formula too. The tool shows the compute processed and the approximate vouchers for each session and in the summary.
 - Why 2 FLOP? The channel open fee is the same for every session (~0.65 FLOP on 17 December). Since the faucet pays twice what you paid, a 2 FLOP session covers its own fee through the grant and leaves FLOP over; most miners do not accept less (on 17 December the cheapest asked ~1.2 FLOP). The 100 FLOP daily grant allowance covers ~25 sessions.
-- Long replies: 0.1.20 asks a question that needs a detailed answer in every session and asks for up to 2048 tokens (change it with `--max-tokens`). The SDK waits about 4 minutes for the miner's reply; above 4096 can time out on slow miners. You can give your own question with `--prompt "…"`; rather than writing a very long question, ask a real question that needs a long answer.
+- Long input (0.1.21): in every session the tool sends a readings table of ~16 thousand tokens (made-up daily weather data, different every session) and asks for a detailed analysis; the reply is at most 1024 tokens. On a 14B miner that is about 600 thousand G_n per session (~0.012 vouchers); the 0.1.20 question brought 3–30 thousand. The table can be shorter, to fit the miner's channel rate and the model's context (the screen says so). Change it with `--input-tokens` (0 = no table, a short question). With your own `--prompt "…"` no table is sent.
 - The tool never goes over your cap; if a miner asks less, it still pays `--per-session`. When no miner fits under your cap, the tool names the cheapest one and the cap it needs (`miners` shows it too).
 - Fees are not part of the budget and change with network load: ~0.01–0.05 FLOP per session when the network is calm, over 1 FLOP when it is busy (on 4 December one transaction cost about 1 FLOP). On 7 December FLOP upgraded the network to fix fees (1014049): the fee multiplier is now capped at 100x. Since 12 December it often goes above 50x during the day; on 14–16 December it was mostly at 95–100x. Most of the fee is the channel open, a heavy transaction: on 14 December at 85–99x it cost ~0.73–0.84 FLOP per session, and a refund when a session failed ~0.66–1.35 FLOP more (the miner submits the close). The tool shows both before it spends, and the summary line shows the network fees the run paid. We do not recommend spending above 50x: the tool then shows the open and refund fees and asks "Continue anyway?"; answer y and it spends up to 100x in that run. With `--yes` it does not spend above 50x; to spend anyway, add `--max-fee-multiplier 100`. Fees earn no vouchers and do not count toward the faucet grant. If the channel open costs more than a quarter of the payment it warns you; with `--yes` it then does not start (add `--ignore-fees` to spend anyway). While fees are high, waiting is better.
 - About 85% of what you pay for a session goes to the miner; the rest goes to the network's validator and audit fees. The summary shows the whole amount you paid as "Spent".
@@ -254,7 +256,7 @@ The tool writes every channel to a journal on your computer before opening it (`
 
 When a new version is out, the tool says "A new version is out" at the end of a command. If FLOP upgrades the network and the old version cannot work with it, it says "FLOP upgraded the network … Update the tool". Either way:
 
-16 December: the network moved to a new runtime (1014057); 0.1.18 and older no longer work. With this runtime vouchers started to follow the compute processed (FLOP announced it on 17 December); 0.1.20 asks for detailed replies in every session to buy more compute.
+16 December: the network moved to a new runtime (1014057); 0.1.18 and older no longer work. With this runtime vouchers started to follow the compute processed (FLOP announced it on 17 December); 0.1.21 sends a long readings table in every session and buys far more compute.
 
 Mac (Terminal), one command:
 
@@ -303,6 +305,12 @@ node kfa.mjs --version
 - **"The grant reached this wallet … (the claim was queued)"**: the faucet had queued your claim; even though the later answers said "capacity full", the grant arrived in your balance and the tool saw it and stopped.
 - **"This request's grant arrived earlier"**: the saved request was paid in an earlier run; the tool at once sends a new request for your latest spending.
 - **"Another kfa command is running with this wallet"**: if two commands write the journal at once, records can be lost, so the tool does not start the second one. Run it again once the other ends, or press Ctrl+C in that window first. `status` still works meanwhile; it only reads.
+- **"… filled up before the open (no free capacity left on chain)"**: other agents filled the miner in the meantime; the tool moves to the next miner without opening a channel or paying anything.
+- **"The network is very busy right now: only …% of the channels opened to miners in the last 2 hours were paid"**: before opening a channel the tool looks at the network's last 2 hours on FLOPScan; when most sessions end in refunds, yours would most likely fail too and the channel open fee would be lost. Try again in 30–60 minutes. To try anyway, answer y (with `--yes`, add `--ignore-busy`).
+- **"2 failed sessions in a row; the network or the miners may be very busy right now"**: after two sessions that opened a channel and failed, the tool stops so fees are not wasted. Your money is refunded; run it again in 30–60 minutes.
+- **"… acknowledged late or was not ready; it is skipped for 6 hours"**: the miner acknowledged the channel very late, or said it was not ready after acknowledging; the tool skips it for 6 hours.
+- **"overbooked" in the miner list**: this miner opened many channels with no capacity in the last hour; such channels get no reply and no payment, and are refunded when they expire. The tool does not pick it meanwhile.
+- **"Detail (…)"**: the SDK's underlying error when a session fails. Add this line when you report a problem.
 - **"The faucet is out of funds right now"**: FLOP's faucet ran out of the balance it hands out (HTTP 503); it has nothing to do with your wallet and it is not the daily limit. It pays again once FLOP's operator refills it. Your request is kept; add `--retry-minutes 720` to the command and the tool sends the same request every 10 minutes, as the faucet asks, never paid twice. Keep the Mac on and plugged in.
 - **"This connection (IP) reached its limit of 3 grants per 24 hours"**: one internet connection gets at most 3 grants in 24 hours (every wallet on the connection counts). The tool says when the first slot frees up; with `--retry-minutes` it waits until then and sends the same request.
 - **"The faucet briefly rate-limited this connection (HTTP 429)"**: too many requests in a short time. Wait 15–30 minutes, then run `claim` once. Retrying in a row makes it longer. In the patient mode (`--retry-minutes`) the tool waits out short limits by itself.

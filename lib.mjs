@@ -55,7 +55,7 @@ export function parseArgs(argv) {
 export const KNOWN_OPTIONS = [
   "keystore", "budget", "per-session", "max-per-session", "sessions", "model", "prompt", "max-tokens", "claim",
   "allow-unproven", "no-wait", "no-github", "send", "wait", "yes", "lang", "rpc", "limit", "pause", "help", "version", "all", "retry-minutes",
-  "ignore-fees", "max-fee-multiplier",
+  "ignore-fees", "max-fee-multiplier", "input-tokens", "ignore-busy",
 ];
 
 /** True when version `a` (x.y.z) is newer than `b`. */
@@ -119,8 +119,16 @@ export function summarizeFlopscan(record, nowMs) {
   // miner's minimum, not the miner failing; only refunds at a paying escrow count against it.
   const refunded = sessions.filter((s) => s.paymentStatus === "REFUNDED" && within2h(s)
     && (minPaid === null || BigInt(s.escrow) >= minPaid));
+  // A channel still open 20 minutes after it opened has missed its turn: most end in a refund when they expire.
+  // Counted like a refund (and only at a paying escrow, for the same reason).
+  const stuck20 = sessions.filter((s) => s.status === "open" && nowMs - Number(s.openedAt) > 20 * 60e3
+    && nowMs - Number(s.openedAt) < 2 * 3600e3 && (minPaid === null || BigInt(s.escrow ?? 0) >= minPaid)).length;
   const lastPaid = paid.length > 0 ? Math.max(...paid.map((s) => Number(s.updatedAt))) : null;
   const stuck = sessions.filter((s) => s.status === "open" && nowMs - Number(s.openedAt) > 30 * 60e3).length;
+  // A channel the miner acknowledged with no free capacity gets a zero cap: it can neither be served nor paid, and is
+  // refunded only when it expires. A miner opening many such channels is overbooked right now.
+  const lastHour = sessions.filter((s) => nowMs - Number(s.openedAt) < 3600e3 && s.capGflopsPerSec !== undefined && s.capGflopsPerSec !== null);
+  const zeroCap = lastHour.filter((s) => Number(s.capGflopsPerSec) === 0).length;
   return {
     active: record?.isActive === true,
     blacklisted: record?.blacklisted === true,
@@ -134,6 +142,9 @@ export function summarizeFlopscan(record, nowMs) {
     lastPaidMin: lastPaid === null ? null : Math.max(0, Math.round((nowMs - lastPaid) / 60000)),
     minPaidEscrow: minPaid,
     stuck30m: stuck,
+    zeroCap1h: zeroCap,
+    stuck20m: stuck20,
+    opened1h: lastHour.length,
     worker: record?.workerBuild?.version ?? null,
     cached: false,
   };
@@ -150,7 +161,9 @@ export function flopscanGate(f, { allowUnproven = false } = {}) {
   if (f.blacklisted) return "blacklisted";
   if (f.lease !== "active") return "no_calibration";
   if (f.availability === "unavailable") return "unavailable";
-  if (f.refunded2h > 0 && f.refunded2h >= f.paid2h) return `mostly_refunded:${f.paid2h}/${f.refunded2h}`;
+  const failed2h = f.refunded2h + (f.stuck20m ?? 0);
+  if (failed2h > 0 && failed2h >= f.paid2h) return `mostly_refunded:${f.paid2h}/${failed2h}`;
+  if ((f.zeroCap1h ?? 0) >= 2 && f.zeroCap1h * 4 >= (f.opened1h ?? 0)) return `overbooked:${f.zeroCap1h}/${f.opened1h}`;
   if (f.paid2h === 0 && allowUnproven === false) return "no_recent_paid";
   return null;
 }
@@ -286,6 +299,54 @@ export const PROMPTS = {
   ],
 };
 
+/** A small seeded generator (mulberry32): the same seed gives the same table. */
+function seeded(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let x = a;
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export const DATA_QUESTION = {
+  tr: "Aşağıda bir hava istasyonunun günlük ölçümleri var (CSV: tarih, sıcaklık °C, nem %, basınç hPa, rüzgâr km/sa, yağış mm). Tablonun tamamını incele ve ayrıntılı bir rapor yaz: mevsimsel eğilimler, en sıcak ve en soğuk dönemler, en yağışlı aylar, aykırı değerler, değişkenler arasındaki ilişkiler ve kısa bir aylık özet tablo.",
+  en: "Below are a weather station's daily readings (CSV: date, temperature °C, humidity %, pressure hPa, wind km/h, rain mm). Go through the whole table and write a detailed report: seasonal trends, the warmest and coldest periods, the wettest months, outliers, relationships between the variables and a short monthly summary table.",
+};
+
+/**
+ * The long input of a session. Since runtime 1014057 vouchers follow processed compute, and the miner spends as much
+ * compute on a prompt token as on a reply token (2·P per token, plus attention) while it reads prompts far faster than
+ * it writes. So each session sends a table of daily weather readings (made up, different every session) and asks for
+ * an analysis: most of the compute is reading the table. Qwen's tokenizer reads digits one by one, so the table's
+ * length in characters is close to its length in tokens.
+ */
+export function dataPrompt(lang, tokens, seed) {
+  const r = seeded(seed);
+  const header = "date,temp_c,humidity_pct,pressure_hpa,wind_kmh,rain_mm";
+  const start = Date.UTC(2023, 0, 1) + Math.floor(r() * 700) * 86400e3;
+  const base = 8 + r() * 10;
+  const swing = 6 + r() * 8;
+  const rows = [];
+  let chars = header.length + 1;
+  for (let i = 0; chars < tokens; i++) {
+    const day = new Date(start + i * 86400e3);
+    const doy = Math.floor((day - Date.UTC(day.getUTCFullYear(), 0, 1)) / 86400e3);
+    const season = -Math.cos((2 * Math.PI * (doy - 15)) / 365);
+    const temp = base + swing * season + (r() - 0.5) * 6;
+    const wet = r() < 0.28 ? Math.pow(r(), 2) * 38 : 0;
+    const hum = Math.min(99, Math.max(18, Math.round(70 - season * 12 + (wet > 0 ? 15 : 0) + (r() - 0.5) * 20)));
+    const pres = 1013 + (r() - 0.5) * 26 - (wet > 0 ? 6 : 0);
+    const wind = Math.max(0, 9 + (r() - 0.3) * 18 + (wet > 0 ? 6 : 0));
+    const row = `${day.toISOString().slice(0, 10)},${temp.toFixed(1)},${hum},${pres.toFixed(1)},${wind.toFixed(1)},${wet.toFixed(1)}`;
+    rows.push(row);
+    chars += row.length + 1;
+  }
+  return `${DATA_QUESTION[lang] ?? DATA_QUESTION.tr}\n\n${header}\n${rows.join("\n")}`;
+}
+
 const MESSAGES = {
   tr: {
     usage: `Kriptolia FLOP Agent {version}: FLOP Testnet'te kendi cüzdanınla doğrulanmış inference satın alır.
@@ -305,14 +366,16 @@ Seçenekler:
   --max-per-session <FLOP>  oturum başına en çok; miner'ın istediği tutar bunu aşarsa atlanır (varsayılan 0.5; en az --per-session kadar)
   --sessions <n>            spend: en çok oturum (varsayılan 10)
   --model <slug>            yalnız bu modeli sunan miner'lar (ör. qwen/qwen3-8b)
-  --prompt "<metin>"        spend: sabit soru (yoksa ayrıntılı yanıt isteyen sorular sırayla)
-  --max-tokens <n>          spend: yanıt uzunluğu; uzun yanıt daha çok hesaplama, daha çok voucher (varsayılan 2048)
+  --input-tokens <n>        spend: her oturumda gönderilen ölçüm tablosunun yaklaşık uzunluğu (token); hesaplamanın, yani voucher'ın çoğu buradan gelir (varsayılan 16000, en çok 30000; 0 = tablo yok)
+  --prompt "<metin>"        spend: kendi sorun (tablo gönderilmez)
+  --max-tokens <n>          spend: yanıt uzunluğu (varsayılan 1024)
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
   --retry-minutes <dk>      claim: faucet meşgul ya da boşken bu kadar dakika boyunca tekrar dener (en çok 720)
   --no-wait                 spend: takılan kanalın iadesini bekleme (sonra recover)
   --ignore-fees             spend: ağ ücretleri yüksekken de harca (normalde --yes ile başlamaz)
+  --ignore-busy             spend: ağ çok yoğunken de başla (oturumların çoğu iadeyle biterken; normalde --yes ile başlamaz)
   --max-fee-multiplier <x>  spend: SDK'nın ücret çarpanı sınırı (varsayılan 50, en çok 100); yüksek ücreti kabul ediyorsan yükselt
   --send                    recover: iadeyi gönder (yoksa yalnız gösterir)
   --wait                    recover: süre dolana kadar bekleyip iadeyi gönder
@@ -417,7 +480,13 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     ipCapWaitRetry: "     Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı; aynı talebi {min} dk sonra yeniden göndereceğim...",
     ipCapLater: "Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı (aynı bağlantıdaki tüm cüzdanlar sayılır). Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene. Aynı talep saklandı.",
     minerCooledDown: "     {host} kanalı onaylamadı; 6 saat boyunca seçilmeyecek.",
+    minerCooledDownSlow: "     {host} kanalı geç onayladı ya da hazır değildi; 6 saat boyunca seçilmeyecek.",
     minersCooling: "Son 6 saatte kanal onaylamayan {n} miner atlanıyor.",
+    promptData: "{question} (+ ~{tokens} token'lık ölçüm tablosu)",
+    capacityGone: "     {host} kanal açılmadan doldu (zincirde boş kapasitesi kalmadı); hiçbir şey ödenmeden sıradaki miner'a geçiliyor.",
+    errorDetail: "     Ayrıntı ({stage}): {detail}",
+    badInputTokens: "--input-tokens en çok {max} olabilir (yazılan: {value}).",
+    reason_overbooked: "kapasitesi aşırı dolu (son 1 saatte {detail} kanal kapasitesiz açıldı)",
     walletBusy: "Bu cüzdanla başka bir kfa komutu çalışıyor ({command}, PID {pid}). İkisi aynı anda kayıt defterine yazarsa kayıtlar silinebilir; o komut bitince yeniden çalıştır (ya da önce o pencerede Ctrl+C).",
     walletBusyStatus: "Not: bu cüzdanla şu an başka bir komut çalışıyor ({command}, PID {pid}); bilgiler yalnız okunuyor.",
     claimLanded: "Hibe cüzdana geldi: +{amount} FLOP (talep sıradaydı; faucet'in cevabı beklenmeden bakiyeden görüldü).",
@@ -431,7 +500,10 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimOk: "Faucet kabul etti: {amount} FLOP (işlem {tx})",
     claimFail: "Faucet vermedi: {error}",
     claimUnknown: "Faucet sonucu belirsiz ({detail}). Aynı istek (nonce {nonce}) bir sonraki claim'de tekrar gönderilir; birkaç saat sonra claim'i yeniden çalıştır.",
-    tooManyFails: "Üst üste {n} oturum olmadı; durduruluyor.",
+    tooManyFails: "Üst üste {n} oturum olmadı; ağ ya da miner'lar şu an çok yoğun olabilir. Ücret boşa gitmesin diye durduruldu; 30–60 dakika sonra tekrar dene.",
+    congested: "Ağ şu an çok yoğun: son 2 saatte miner'lara açılan kanalların yalnız %{pct}'i ödendi ({paid} ödendi, {bad} olmadı; FLOPScan). Böyle zamanlarda oturumların çoğu iadeyle biter ve ağ ücreti boşa gider; 30–60 dakika sonra denemeni öneririz.",
+    congestedAsk: "Yine de devam edilsin mi? (e/h)",
+    congestedYes: "--yes ile çalışırken ağ bu kadar yoğunken başlamıyor (yine de denemek için --ignore-busy).",
     summary: "Özet: {ok} oturum tamam, {fail} olmadı. Harcanan: {spent} FLOP. Ağ ücretleri: ~{fees} FLOP. Bakiye: {before} → {after} FLOP.",
     summaryCompute: "İşlenen hesaplama: {gn} G_n, voucher ≈ {voucher}. Voucher işlenen hesaplamaya göre yazılır, ödediğin tutara göre değil (16 Aralık'taki ağ yükseltmesinden beri); faucet hibesi ise ödemenin 2 katı.",
     recoverNone: "Bekleyen kanal yok.",
@@ -476,7 +548,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     reason_no_calibration: "kalibrasyonu yok",
     reason_unavailable: "müsait değil",
     reason_no_flopscan: "FLOPScan verisi alınamadı",
-    reason_mostly_refunded: "son 2 saatte ödeme/iade {detail}",
+    reason_mostly_refunded: "son 2 saatte ödenen/olmayan oturum {detail}",
     reason_no_proof: "kanıt yok",
     reason_timeout: "yanıt vermedi (zaman aşımı)",
     reason_unreachable: "ulaşılamıyor",
@@ -515,14 +587,16 @@ Options:
   --max-per-session <FLOP>  most per session; a miner asking more is skipped (default 0.5, at least --per-session)
   --sessions <n>            spend: most sessions (default 10)
   --model <slug>            only miners serving this model (e.g. qwen/qwen3-8b)
-  --prompt "<text>"         spend: fixed prompt (otherwise prompts asking for a detailed answer rotate)
-  --max-tokens <n>          spend: reply length; a longer reply is more compute, more vouchers (default 2048)
+  --input-tokens <n>        spend: rough length of the readings table sent in every session (tokens); most of the compute, so most of the vouchers, comes from it (default 16000, at most 30000; 0 = no table)
+  --prompt "<text>"         spend: your own prompt (no table is sent)
+  --max-tokens <n>          spend: reply length (default 1024)
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
   --retry-minutes <min>     claim: while the faucet is busy or empty, keep trying for this many minutes (at most 720)
   --no-wait                 spend: do not wait to refund a stuck channel (run recover later)
   --ignore-fees             spend: spend even while network fees are high (otherwise --yes does not start)
+  --ignore-busy             spend: start even while the network is very busy (most sessions ending in refunds; by default it does not start under --yes)
   --max-fee-multiplier <x>  spend: the SDK's fee multiplier ceiling (default 50; at most 100), if you accept high fees
   --send                    recover: submit (otherwise only shows)
   --wait                    recover: wait until refundable, then submit
@@ -627,7 +701,13 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     ipCapWaitRetry: "     This connection (IP) reached its limit of 3 grants per 24 hours; sending the same request again in {min} min...",
     ipCapLater: "This connection (IP) reached its limit of 3 grants per 24 hours (every wallet on the connection counts). Run claim again in a few hours, or wait with --retry-minutes. The same request is kept.",
     minerCooledDown: "     {host} did not acknowledge the channel; it is skipped for 6 hours.",
+    minerCooledDownSlow: "     {host} acknowledged late or was not ready; it is skipped for 6 hours.",
     minersCooling: "Skipping {n} miner(s) that did not acknowledge a channel in the last 6 hours.",
+    promptData: "{question} (+ a table of ~{tokens} tokens)",
+    capacityGone: "     {host} filled up before the open (no free capacity left on chain); moving to the next miner, nothing paid.",
+    errorDetail: "     Detail ({stage}): {detail}",
+    badInputTokens: "--input-tokens can be at most {max} (given: {value}).",
+    reason_overbooked: "overbooked (in the last hour {detail} channels opened with no capacity)",
     walletBusy: "Another kfa command is running with this wallet ({command}, PID {pid}). If both write the journal at once, records can be lost; run this again once it ends (or press Ctrl+C in that window first).",
     walletBusyStatus: "Note: another command is running with this wallet right now ({command}, PID {pid}); this only reads.",
     claimLanded: "The grant reached this wallet: +{amount} FLOP (the claim was queued; seen in the balance without waiting for the faucet's answer).",
@@ -641,7 +721,10 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimOk: "Faucet accepted: {amount} FLOP (tx {tx})",
     claimFail: "Faucet refused: {error}",
     claimUnknown: "Faucet outcome unknown ({detail}). The same request (nonce {nonce}) is sent again on the next claim; run claim again in a few hours.",
-    tooManyFails: "{n} failed sessions in a row; stopping.",
+    tooManyFails: "{n} failed sessions in a row; the network or the miners may be very busy right now. Stopped so fees are not wasted; try again in 30–60 minutes.",
+    congested: "The network is very busy right now: only {pct}% of the channels opened to miners in the last 2 hours were paid ({paid} paid, {bad} failed; FLOPScan). At such times most sessions end in a refund and the network fees are lost; we suggest trying again in 30–60 minutes.",
+    congestedAsk: "Continue anyway? (y/n)",
+    congestedYes: "With --yes it does not start while the network is this busy (to try anyway, add --ignore-busy).",
     summary: "Summary: {ok} sessions done, {fail} failed. Spent: {spent} FLOP. Network fees: ~{fees} FLOP. Balance: {before} → {after} FLOP.",
     summaryCompute: "Compute processed: {gn} G_n, vouchers ≈ {voucher}. Vouchers follow the compute processed, not the amount paid (since the network upgrade of 16 December); the faucet grant is twice the payment.",
     recoverNone: "No pending channel.",
@@ -686,7 +769,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     reason_no_calibration: "no calibration",
     reason_unavailable: "unavailable",
     reason_no_flopscan: "no FLOPScan data",
-    reason_mostly_refunded: "paid/refunded in the last 2 hours {detail}",
+    reason_mostly_refunded: "paid/failed sessions in the last 2 hours {detail}",
     reason_no_proof: "no proof",
     reason_timeout: "no answer (timeout)",
     reason_unreachable: "unreachable",
@@ -727,7 +810,7 @@ export function reasonText(t, reason) {
 const REASON_GROUPS = {
   escrow_above_cap: "cap",
   over_budget: "budget", low_balance: "budget",
-  no_recent_paid: "record", mostly_refunded: "record",
+  no_recent_paid: "record", mostly_refunded: "record", overbooked: "busy",
   fully_reserved: "busy", too_many_reservations: "busy", no_capacity: "busy", no_cap: "busy", unavailable: "busy",
   not_ready: "not_ready",
   timeout: "unreachable", unreachable: "unreachable", proof_http: "unreachable", proof_too_large: "unreachable", bad_proof: "unreachable",

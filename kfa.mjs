@@ -16,12 +16,12 @@ import { cryptoWaitReady, decodeAddress } from "@polkadot/util-crypto";
 import { hexToU8a, u8aToHex } from "@polkadot/util";
 import * as sdk from "@flop-labs/sdk";
 import {
-  TESTNET_GENESIS, PROMPTS, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
+  TESTNET_GENESIS, PROMPTS, DATA_QUESTION, dataPrompt, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
   summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.20";
+export const VERSION = "0.1.21";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -73,6 +73,26 @@ const IP_CAP_WAIT_SECONDS = 1800;
 const OUTCOME_WAIT_MS = 120e3;
 // The SDK (0.17.2) waits up to 255 s for a miner's text reply; longer replies than this can run out of time on slow miners.
 const LONG_REPLY_TOKENS = 4096;
+// The table each session sends (dataPrompt): its default and largest length in tokens, and the length below which it
+// is left out. The pallet settles a channel's compute at no more than its reserved rate per block since it opened, so
+// a session's compute is kept within about SETTLE_BLOCKS of that rate: the payment then settles within minutes.
+const DEFAULT_INPUT_TOKENS = 16000;
+const MAX_INPUT_TOKENS = 30000;
+const MIN_INPUT_TOKENS = 2000;
+const SETTLE_BLOCKS = 240n;
+// Miners acknowledge a force-open within a few minutes; one that took this long and then failed sits out like a
+// miner that never acknowledged.
+const SLOW_ACK_MS = 8 * 60e3;
+// The network is too busy to start when, over the last two hours of the servable miners (at least this many sessions),
+// fewer than this share were paid.
+const BUSY_MIN_SAMPLE = 40;
+const BUSY_MIN_PAID_PCT = 40;
+// The context each model's serving profile pins (gateway catalog, 17 Dec), for when the catalog cannot be read.
+const KNOWN_CONTEXTS = {
+  "qwen/qwen3-1.7b": 40960, "qwen/qwen3-4b": 40960, "qwen/qwen3-8b": 40960, "qwen/qwen3-14b": 40960,
+  "qwen/qwen3-coder-30b-a3b-instruct-fp8": 40960, "qwen/qwen3-32b-fp8": 16384,
+  "qwen/qwen2.5-7b-instruct": 32768, "qwen/qwen2.5-14b-instruct": 32768,
+};
 const RATE_LIMIT_PAUSE_SECONDS = 300; // --retry-minutes: after a 429, wait at least this long, then send the same request
 const MAX_RATE_LIMIT_PAUSE_SECONDS = 900; // a longer 429 ends the run (the request is kept for later)
 const CHAIN_CACHE_MS = 30 * 60e3;
@@ -407,13 +427,16 @@ async function loadCandidates(opts, t) {
 /** Per-miner prices from the gateway catalog; missing entries use the testnet default. */
 async function loadCatalog() {
   const byMiner = new Map();
+  byMiner.contexts = new Map(); // model -> the context length its serving profile pins
   let catalog;
   try {
-    catalog = await getJson(`${GATEWAY}/v1/models`);
+    catalog = await getJson(`${GATEWAY}/v1/models`, 30000);
   } catch {
     return byMiner;
   }
   for (const model of catalog?.data ?? []) {
+    const context = Number(model?.["x-flop"]?.serving_profile?.max_model_len ?? model?.context_length);
+    if (Number.isSafeInteger(context) && context > 0) byMiner.contexts.set(model.id, context);
     for (const p of model?.["x-flop"]?.price_sources ?? []) {
       try {
         const gnPerToken = maxBig(BigInt(p.gn_per_completion_token ?? 30), BigInt(p.gn_per_prompt_token ?? 30));
@@ -457,6 +480,7 @@ function slimRecord(r) {
       settled: r?.work?.settled, inFlight: r?.work?.inFlight,
       recentSessions: (r?.work?.recentSessions ?? []).map((x) => ({
         paymentStatus: x.paymentStatus, status: x.status, escrow: x.escrow, openedAt: x.openedAt, updatedAt: x.updatedAt, agent: x.agent,
+        capGflopsPerSec: x.capGflopsPerSec,
       })),
     },
   };
@@ -604,7 +628,7 @@ function chainConstants(api) {
 export async function evaluateMiners(api, candidates, p) {
   const now = deps.now();
   const consts = chainConstants(api);
-  const promptTokens = BigInt(Math.ceil(p.promptChars / 2) + 16);
+  const promptTokens = p.promptTokens !== undefined ? BigInt(p.promptTokens) : BigInt(Math.ceil(p.promptChars / 2) + 16);
   const wantModel = typeof p.model === "string" ? p.model.toLowerCase() : null;
   const gateOptions = { allowUnproven: p.allowUnproven === true };
   // 1) The miner's own signed proof and its chain capacity: most candidates stop here.
@@ -655,7 +679,14 @@ export async function evaluateMiners(api, candidates, p) {
     c.escrow = sized.escrow;
     if (sized.escrow === null) c.escrowReason = `${sized.reason}:${formatFlop(sized.need, 4)}`;
   }
-  return { ...rankCandidates(checked, gateOptions), flopscanDown: breaker.down };
+  // The network's state, from every servable miner's last two hours: paid sessions against refunded and stuck ones.
+  const network = { paid: 0, bad: 0 };
+  for (const c of servable) {
+    if (c.flopscan === null) continue;
+    network.paid += c.flopscan.paid2h;
+    network.bad += c.flopscan.refunded2h + (c.flopscan.stuck20m ?? 0);
+  }
+  return { ...rankCandidates(checked, gateOptions), flopscanDown: breaker.down, network };
 }
 
 /** The cheapest miner left out only by the per-session cap, to suggest a cap that reaches it. */
@@ -896,6 +927,7 @@ function startHeartbeat(api, entry, t, onStall, everyMs = 60000) {
         block = String(info.block);
         if (info.state !== null) entry.seenOnChain = true;
         if (info.state !== null) entry.lastState = info.state; // PendingAck until the miner acknowledges
+        if (info.state === "Open" && entry.openSeenAt === undefined) entry.openSeenAt = isoNow();
         if ((info.state === "Open" || info.state === "PendingAck") && info.block > info.end + STALL_BLOCKS) onStall();
       }
       const minutes = Math.round((deps.now() - started) / 60000);
@@ -1240,12 +1272,45 @@ function settings(opts, t) {
     // already said so; before 0.1.19 the default 0.5 cap then left every miner out).
     maxPerSession: maxBig(perSession, amount("max-per-session", "0.5")),
     sessions: whole("sessions", 10),
-    maxTokens: whole("max-tokens", 2048),
+    maxTokens: whole("max-tokens", 1024),
+    inputTokens: inputTokensOption(opts, t),
     pauseSeconds: whole("pause", 10),
     model: typeof opts.model === "string" ? opts.model : undefined,
     allowUnproven: opts["allow-unproven"] === true,
     maxFeeMultiplierRaw: feeCeiling(opts, t),
   };
+}
+
+/** --input-tokens: the table's length in tokens (0 leaves it out). */
+function inputTokensOption(opts, t) {
+  const value = opts["input-tokens"];
+  if (value === undefined) return DEFAULT_INPUT_TOKENS;
+  const text = String(value).trim();
+  if (/^0+(?:[.,]0+)?$/.test(text)) return 0;
+  let n;
+  try {
+    n = positiveInt(value, "input-tokens", DEFAULT_INPUT_TOKENS);
+  } catch {
+    throw new Error(t("badInt", { name: "--input-tokens", value: text }));
+  }
+  if (n > MAX_INPUT_TOKENS) throw new Error(t("badInputTokens", { max: MAX_INPUT_TOKENS, value: text }));
+  return n;
+}
+
+/**
+ * The table length for this miner: within its model's context (the catalog's serving profile), and no more compute
+ * than its channel's reserved rate settles in SETTLE_BLOCKS (about 1.3 × the catalog's G_n per token: attention over
+ * a long context adds about a quarter). Below MIN_INPUT_TOKENS the table is left out.
+ */
+export function inputTokensFor(chosen, s, catalog) {
+  if (s.inputTokens <= 0) return 0;
+  const context = catalog?.contexts?.get(chosen.model) ?? KNOWN_CONTEXTS[String(chosen.model).toLowerCase()] ?? 16384;
+  const byContext = context - s.maxTokens - 1500;
+  const price = catalog?.get?.(`${chosen.address}|${chosen.model}`) ?? DEFAULT_PRICE;
+  const rate = chosen.capacity?.rate ?? 0n;
+  const byRate = rate > 0n ? Number((rate * SETTLE_BLOCKS * 10n) / (price.gnPerToken * 13n)) - s.maxTokens : s.inputTokens;
+  const n = Math.min(s.inputTokens, byContext, byRate);
+  return n >= MIN_INPUT_TOKENS ? n : 0;
 }
 
 /** --max-fee-multiplier: the SDK's pre-open fee ceiling (default 50x), as FixedU128 raw units; undefined when not set. */
@@ -1438,6 +1503,18 @@ async function runSession(client, journal, entry, chosen, prompt, maxTokens, t, 
     api: client.api, signer: client.signer, miner: chosen.address, model: chosen.model, prompt: promptFor(chosen.model, prompt),
     maxFlop: chosen.escrow, maxTokens, maxDurationSeconds: SESSION_SECONDS, via: "force", endpoint: chosen.endpoint,
     ...(maxFeeMultiplierRaw === undefined ? {} : { maxFeeMultiplierRaw }),
+    // The miner's capacity was read a minute or two ago; busy miners fill up in between, and a channel acknowledged
+    // with no free capacity can neither be served nor paid. Read it again just before the open: if it is gone,
+    // nothing is submitted.
+    beforeOpen: async () => {
+      let capacity;
+      try {
+        capacity = await deps.sdk.computeChannel.readMinerCapacity(client.api, chosen.address);
+      } catch {
+        return; // unread now: the earlier read stands
+      }
+      if (capacity && capacity.fits === false) throw Object.assign(new Error("miner capacity filled before the open"), { capacityGone: true });
+    },
     onPrepared: async (intent) => {
       entry.channelId = intent.channelId;
       entry.status = "prepared";
@@ -1456,6 +1533,8 @@ async function runSession(client, journal, entry, chosen, prompt, maxTokens, t, 
 async function cmdSpend(opts, t, lang) {
   const s = settings(opts, t);
   const prompts = typeof opts.prompt === "string" ? [opts.prompt] : PROMPTS[lang] ?? PROMPTS.tr;
+  // Without --prompt every session sends a long readings table (most of the compute; --input-tokens 0 leaves it out).
+  const useTable = typeof opts.prompt !== "string" && s.inputTokens > 0;
   process.once("SIGINT", () => { log(); log(t("interrupted")); process.exit(130); });
   await withWallet(opts, t, async (client, pair, journal) => {
     for (const entry of pendingEntries(journal)) {
@@ -1544,6 +1623,8 @@ async function cmdSpend(opts, t, lang) {
     let settled = 0;
     let failed = 0;
     let failStreak = 0;
+    let costlyStreak = 0; // failures in a row that opened a channel, so paid network fees
+    let busyChecked = false;
     let computeGn = 0n; // processed compute of this run's settled sessions: what vouchers follow
     let computeVouchers = 0n;
     let idleRounds = 0;
@@ -1580,8 +1661,25 @@ async function cmdSpend(opts, t, lang) {
       log(t("loadingMiners", { count: pool.length }));
       const ranking = await evaluateMiners(client.api, pool, {
         ...s, remaining, available, promptChars: prompt.length + 12, catalog,
+        ...(useTable ? { promptTokens: s.inputTokens + 600 } : {}),
       });
       if (ranking.flopscanDown) log(t("flopscanDown"));
+      // Once per run, before anything is paid: when most of the network's recent sessions failed, ours would likely too.
+      if (busyChecked === false && ranking.network) {
+        busyChecked = true;
+        const { paid, bad } = ranking.network;
+        if (paid + bad >= BUSY_MIN_SAMPLE && paid * 100 < (paid + bad) * BUSY_MIN_PAID_PCT && opts["ignore-busy"] !== true) {
+          log(t("congested", { pct: Math.round((paid * 100) / (paid + bad)), paid, bad }));
+          if (opts.yes === true) {
+            log(t("congestedYes"));
+            break;
+          }
+          if (await deps.confirm(t("congestedAsk")) === false) {
+            log(t("aborted"));
+            break;
+          }
+        }
+      }
       const chosen = ranking.ok[0];
       if (chosen === undefined) {
         idleRounds++;
@@ -1600,14 +1698,17 @@ async function cmdSpend(opts, t, lang) {
       idleRounds = 0;
       const lagNow = await finalityLag(client.api).catch(() => null);
       if (lagNow === null || lagNow > MAX_FINALITY_LAG) continue; // re-checked, and waited for, at the top of the loop
-      log(t("sessionStart", { n, host: hostOf(chosen.endpoint), model: chosen.model, escrow: formatFlop(chosen.escrow, 4), prompt }));
+      const tableTokens = useTable ? inputTokensFor(chosen, s, catalog) : 0;
+      const sessionPrompt = tableTokens > 0 ? dataPrompt(lang, tableTokens, (deps.now() + n) >>> 0) : prompt;
+      const shown = tableTokens > 0 ? t("promptData", { question: DATA_QUESTION[lang] ?? DATA_QUESTION.tr, tokens: tableTokens }) : prompt;
+      log(t("sessionStart", { n, host: hostOf(chosen.endpoint), model: chosen.model, escrow: formatFlop(chosen.escrow, 4), prompt: shown }));
       const entry = {
         id: `${deps.now()}-${n}`, channelId: null, miner: chosen.address, endpoint: chosen.endpoint, model: chosen.model,
         escrow: chosen.escrow.toString(), status: "starting", createdAt: isoNow(),
       };
       runEntries.push(entry);
       try {
-        const result = await runSession(client, journal, entry, chosen, prompt, s.maxTokens, t, sdkCeiling);
+        const result = await runSession(client, journal, entry, chosen, sessionPrompt, s.maxTokens, t, sdkCeiling);
         entry.channelId ??= u8aToHex(result.channelId);
         entry.seenOnChain = true;
         entry.settleTx = result.settleTx;
@@ -1616,6 +1717,7 @@ async function cmdSpend(opts, t, lang) {
         spent += chosen.escrow;
         settled++;
         failStreak = 0;
+        costlyStreak = 0;
         if ("minerPaid" in result.settlement) {
           entry.status = "settled";
           entry.minerPaid = result.settlement.minerPaid.toString();
@@ -1650,21 +1752,43 @@ async function cmdSpend(opts, t, lang) {
           }
           break;
         }
+        if (error?.capacityGone === true) {
+          // Nothing was submitted or paid: the same session number goes to the next miner.
+          log(t("capacityGone", { host: hostOf(chosen.endpoint) }));
+          cooldown.add(chosen.address);
+          runEntries.splice(runEntries.indexOf(entry), 1);
+          continue;
+        }
         failed++;
         failStreak++;
         cooldown.add(chosen.address);
+        if (error?.channelId instanceof Uint8Array || entry.channelId) costlyStreak++;
         const message = String(error?.message ?? error);
         log(t("sessionFail", { n, error: message.slice(0, 300) }));
         const diag = error?.stalled ? undefined : deps.sdk.getDirectSessionDiagnostics?.(error);
         if (diag?.recovery) log(t("sdkRecovery", { code: diag.recovery.code, outcome: diag.recovery.outcome }));
+        // What lay under the SDK's summary (the session's own failure, then the recovery's), for the record and the user.
+        const inner = (Array.isArray(error?.cause?.errors) ? error.cause.errors : error?.cause ? [error.cause] : [])
+          .map((e) => String(e?.message ?? e)).filter((m) => m !== "" && m !== message);
+        const detail = inner.join(" | ").slice(0, 400);
+        if (detail !== "" || diag?.failure) {
+          log(t("errorDetail", { stage: diag?.failure ? `${diag.failure.stage}/${diag.failure.code}` : "-", detail: detail.slice(0, 300) || "-" }));
+        }
         // The miner never acknowledged the force-open (the SDK says so, or the channel was still PendingAck when the
         // session gave up at least 15 minutes in; acknowledgements come within ~6): later runs skip it for a while too.
         const waitedLong = deps.now() - Date.parse(entry.createdAt) >= 15 * 60e3;
         const neverAcked = /acknowledg\w* timed out/i.test(message) || diag?.failure?.code === "ACK_TIMEOUT"
           || diag?.recovery?.code === "FORCE_OPEN_EXPIRED" || (entry.lastState === "PendingAck" && waitedLong);
+        // A miner that acknowledged only after many minutes, or then said it was not ready, failed the session
+        // without being asked anything: later runs skip it for a while too.
+        const notReady = /model identity mismatch or not ready|enclave key or miner mismatch/i.test(`${message} ${detail}`);
+        const slowAck = typeof entry.openSeenAt === "string" && Date.parse(entry.openSeenAt) - Date.parse(entry.createdAt) >= SLOW_ACK_MS;
         if (neverAcked) {
           rememberCooldown(chosen.address);
           log(t("minerCooledDown", { host: hostOf(chosen.endpoint) }));
+        } else if (notReady || slowAck) {
+          rememberCooldown(chosen.address);
+          log(t("minerCooledDownSlow", { host: hostOf(chosen.endpoint) }));
         }
         if (message.includes("open submission outcome unknown")) log(t("openUnknown"));
         const causes = [message, error?.cause?.message, ...(Array.isArray(error?.cause?.errors) ? error.cause.errors.map((e) => e?.message) : [])];
@@ -1677,6 +1801,7 @@ async function cmdSpend(opts, t, lang) {
         if (channelId) {
           entry.channelId = channelId;
           entry.error = message.slice(0, 400);
+          if (detail !== "") entry.errorDetail = detail;
           if (diag) entry.seenOnChain = true;
           const refundedBySdk = diag?.recovery?.outcome === "confirmed"
             && ["TIMED_OUT_REFUNDED", "FORCE_OPEN_EXPIRED"].includes(diag.recovery.code);
@@ -1695,10 +1820,12 @@ async function cmdSpend(opts, t, lang) {
             failed--;
             settled++;
             failStreak = 0;
+            costlyStreak = 0;
             spent += chosen.escrow;
           }
         }
-        if (failStreak >= 3) {
+        // Two failures in a row that each paid a channel open stop the run (four, when nothing was submitted).
+        if (costlyStreak >= 2 || failStreak >= 4) {
           log(t("tooManyFails", { n: failStreak }));
           break;
         }

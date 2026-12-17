@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText
+  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION
 } from "../lib.mjs";
 
 const A = "5FNcP6DJeVoxipbzDsv77sHPQQnB93JcRK4yWnA4857pnJhU";
@@ -208,7 +208,7 @@ test("messages: both languages, placeholders, reasons", () => {
   assert.equal(reasonText(tr, "proof_http:503"), "uç nokta HTTP 503 döndü");
   assert.equal(reasonText(en, "other_model:qwen/qwen3-14b"), "serves another model (qwen/qwen3-14b)");
   assert.equal(reasonText(tr, "something_new"), "something_new");
-  assert.equal(reasonText(tr, "mostly_refunded:3/5"), "son 2 saatte ödeme/iade 3/5");
+  assert.equal(reasonText(tr, "mostly_refunded:3/5"), "son 2 saatte ödenen/olmayan oturum 3/5");
   assert.equal(reasonText(en, "no_flopscan"), "no FLOPScan data");
   assert.equal(tr("state_Open"), "açık");
   assert.match(tr("plan", { budget: "2.0000", per: "0.9000", max: "1.0000", sessions: 2 }), /oturum başı 0\.9000–1\.0000 FLOP \(miner'ın istediği kadar\)/);
@@ -271,4 +271,53 @@ test("multiplierText shows a FixedU128 fee multiplier", () => {
   assert.equal(multiplierText(50n * 10n ** 18n), "50x");
   assert.equal(multiplierText(1973n * 10n ** 18n + 4n * 10n ** 16n), "1973x");
   assert.equal(multiplierText(undefined), "?");
+});
+
+test("a miner that opened many zero-capacity channels in the last hour is overbooked; old or uncapped ones do not count", () => {
+  const NOW2 = Date.parse("2026-12-17T13:00:00Z");
+  const ch = (minAgo, cap, extra = {}) => ({ paymentStatus: "LOCKED", status: "open", escrow: "2000000000000000000", openedAt: NOW2 - minAgo * 60e3, updatedAt: NOW2 - minAgo * 60e3, capGflopsPerSec: cap, ...extra });
+  const paid = (minAgo) => ({ ...ch(minAgo, 5438), paymentStatus: "PAID", status: "settled" });
+  const rec = (sessions) => ({ isActive: true, blacklisted: false, availability: "available", calibration: { leaseState: "active" }, work: { settled: 9, inFlight: 3, recentSessions: sessions } });
+  const busy = summarizeFlopscan(rec([paid(5), paid(9), ch(3, 0), ch(4, 0), ch(8, 0), ch(12, 5438), ch(20, 0)]), NOW2);
+  assert.equal(busy.zeroCap1h, 4);
+  assert.equal(busy.opened1h, 7);
+  assert.equal(flopscanGate(busy), "overbooked:4/7");
+  assert.equal(reasonText(makeT("tr"), "overbooked:4/7"), "kapasitesi aşırı dolu (son 1 saatte 4/7 kanal kapasitesiz açıldı)");
+  // One stray zero, zeros older than an hour, or records without the field: not overbooked.
+  assert.equal(flopscanGate(summarizeFlopscan(rec([paid(5), paid(9), ch(3, 0), ch(12, 5438)]), NOW2)), null);
+  assert.equal(flopscanGate(summarizeFlopscan(rec([paid(5), paid(9), ch(130, 0), ch(140, 0), ch(150, 0)]), NOW2)), null);
+  assert.equal(flopscanGate(summarizeFlopscan(rec([paid(5), paid(9), { ...ch(3, 0), capGflopsPerSec: undefined }, { ...ch(4, 0), capGflopsPerSec: undefined }]), NOW2)), null);
+  // Many channels with only a few zeros (under a quarter) still pass.
+  const fine = [paid(5), paid(9), ch(2, 0), ch(3, 0), ...Array.from({ length: 8 }, (_, i) => ch(4 + i, 5438))];
+  assert.equal(flopscanGate(summarizeFlopscan(rec(fine), NOW2)), null);
+});
+
+test("dataPrompt: the question, then a CSV of daily readings about as long as asked, different for every seed", () => {
+  const a = dataPrompt("tr", 8000, 1);
+  const b = dataPrompt("tr", 8000, 2);
+  const e = dataPrompt("en", 3000, 1);
+  assert.ok(a.startsWith(`${DATA_QUESTION.tr}\n\ndate,temp_c,humidity_pct,pressure_hpa,wind_kmh,rain_mm\n`));
+  assert.ok(e.startsWith(DATA_QUESTION.en));
+  const table = a.slice(DATA_QUESTION.tr.length + 2);
+  assert.ok(table.length >= 8000 && table.length < 8100, String(table.length));
+  const rows = table.split("\n").slice(1);
+  assert.ok(rows.every((r) => /^\d{4}-\d{2}-\d{2},-?\d+\.\d,\d{2},\d{3,4}\.\d,\d+\.\d,\d+\.\d$/.test(r)), rows.find((r) => !/^\d{4}-\d{2}-\d{2},-?\d+\.\d,\d{2},\d{3,4}\.\d,\d+\.\d,\d+\.\d$/.test(r)));
+  // Consecutive days.
+  assert.equal(Date.parse(rows[1].slice(0, 10)) - Date.parse(rows[0].slice(0, 10)), 86400e3);
+  assert.notEqual(a, b);
+  assert.equal(dataPrompt("tr", 8000, 1), a, "the same seed gives the same table");
+});
+
+test("channels still open 20 minutes after opening count against a miner like refunds (at a paying escrow)", () => {
+  const NOW3 = Date.parse("2026-12-17T15:00:00Z");
+  const paid = (minAgo) => ({ paymentStatus: "PAID", status: "settled", escrow: "2000000000000000000", openedAt: NOW3 - (minAgo + 3) * 60e3, updatedAt: NOW3 - minAgo * 60e3 });
+  const open = (minAgo, escrow = "2000000000000000000") => ({ paymentStatus: "LOCKED", status: "open", escrow, openedAt: NOW3 - minAgo * 60e3, updatedAt: NOW3 - minAgo * 60e3, capGflopsPerSec: 5438 });
+  const rec = (sessions) => ({ isActive: true, blacklisted: false, availability: "available", calibration: { leaseState: "active" }, work: { settled: 9, inFlight: 3, recentSessions: sessions } });
+  const jammed = summarizeFlopscan(rec([paid(5), paid(15), paid(25), open(25), open(30), open(40), open(50), open(5), open(10)]), NOW3);
+  assert.equal(jammed.stuck20m, 4);
+  assert.equal(flopscanGate(jammed), "mostly_refunded:3/4");
+  // Young channels, channels older than 2 hours and channels under the miner's paid escrow do not count.
+  const fine = summarizeFlopscan(rec([paid(5), paid(15), paid(25), open(5), open(15), open(150), open(30, "100000000000000000")]), NOW3);
+  assert.equal(fine.stuck20m, 0);
+  assert.equal(flopscanGate(fine), null);
 });
