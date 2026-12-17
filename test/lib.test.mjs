@@ -321,3 +321,15 @@ test("channels still open 20 minutes after opening count against a miner like re
   assert.equal(fine.stuck20m, 0);
   assert.equal(flopscanGate(fine), null);
 });
+
+test("a miner with half or more of its latest channels still open is swamped; few records or fewer open ones are not", () => {
+  const NOW4 = Date.parse("2026-12-17T16:00:00Z");
+  const paid = (minAgo) => ({ paymentStatus: "PAID", status: "settled", escrow: "2000000000000000000", openedAt: NOW4 - (minAgo + 3) * 60e3, updatedAt: NOW4 - minAgo * 60e3, capGflopsPerSec: 5438 });
+  const open = (minAgo) => ({ paymentStatus: "LOCKED", status: "open", escrow: "2000000000000000000", openedAt: NOW4 - minAgo * 60e3, updatedAt: NOW4 - minAgo * 60e3, capGflopsPerSec: 5438 });
+  const rec = (sessions) => ({ isActive: true, blacklisted: false, availability: "available", calibration: { leaseState: "active" }, work: { settled: 9, inFlight: 3, recentSessions: sessions } });
+  const many = (n, f) => Array.from({ length: n }, (_, i) => f(1 + (i % 15)));
+  assert.equal(flopscanGate(summarizeFlopscan(rec([...many(10, paid), ...many(12, open)]), NOW4)), "swamped:12/22");
+  assert.equal(reasonText(makeT("tr"), "swamped:12/22"), "aşırı yüklü (son kanallarından 12/22 hâlâ açık)");
+  assert.equal(flopscanGate(summarizeFlopscan(rec([...many(5, paid), ...many(9, open)]), NOW4)), null, "under 20 records");
+  assert.equal(flopscanGate(summarizeFlopscan(rec([...many(15, paid), ...many(10, open)]), NOW4)), null, "10 of 25 open");
+});

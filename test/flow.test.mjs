@@ -1277,21 +1277,24 @@ test("claim: an IP at its 3 grants a day says when the slot frees; --retry-minut
   assert.match(unknown.out, /Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene/);
 });
 
-test("spend: a miner that never acknowledged is skipped by later runs for 6 hours", async () => {
-  const w = world({ sessions: ["refundedBySdk"] });
-  const first = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+test("spend: a miner that never acknowledged, and its neighbours on the same server, are skipped for 6 hours", async () => {
+  const w = world({ sessions: ["refundedBySdk"], github: `Operator: ${THIRD.address} at ${THIRD.endpoint}/` });
+  const first = await run(w, ["spend", "--keystore", keystore, "--yes", "--sessions", "1"]);
   assert.match(first.out, /miner08\.95-216-35-23\.sslip\.io kanalı onaylamadı; 6 saat boyunca seçilmeyecek\./);
+  assert.match(first.out, /Aynı sunucudaki 1 miner de 6 saat seçilmeyecek\./);
   const miners = () => w.calls.filter((c) => c[0] === "session").map((c) => c[1]);
   assert.deepEqual(miners(), [GOOD.address]);
+  const cooling = JSON.parse(readFileSync(join(home, "miner-cooldown.json"), "utf8"));
+  assert.ok(GOOD.address in cooling && "server:95-216-35-23" in cooling, JSON.stringify(cooling));
 
-  const second = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
-  assert.match(second.out, /Son 6 saatte kanal onaylamayan 1 miner atlanıyor\./);
-  assert.notEqual(miners()[1], GOOD.address);
+  const second = await run(w, ["spend", "--keystore", keystore, "--yes", "--sessions", "1"]);
+  assert.match(second.out, /Son 6 saatte kanal onaylamayan miner'lar ve aynı sunucudakiler: 2 miner atlanıyor\./);
+  assert.equal(miners()[1], THIRD.address, "miner02 on the same server is skipped too");
   assert.match(second.out, /\[1\] Tamam ✓/);
 
   w.clock.ms += 6 * 3600e3 + 1000;
-  const third = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
-  assert.doesNotMatch(third.out, /onaylamayan/);
+  const third = await run(w, ["spend", "--keystore", keystore, "--yes", "--sessions", "1"]);
+  assert.doesNotMatch(third.out, /atlanıyor/);
   assert.equal(miners()[2], GOOD.address);
 });
 

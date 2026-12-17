@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 17 Aralık 2026 · araç sürümü 0.1.21 · [English guide](GUIDE.md)
+Son güncelleme: 17 Aralık 2026 · araç sürümü 0.1.22 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -309,6 +309,8 @@ node kfa.mjs --version
 - **"Ağ şu an çok yoğun: son 2 saatte miner'lara açılan kanalların yalnız %… ödendi"**: araç kanal açmadan önce FLOPScan'den ağın son 2 saatine bakar; oturumların çoğu iadeyle bitiyorsa senin oturumların da büyük ihtimalle olmaz ve kanal açma ücreti boşa gider. 30–60 dakika sonra tekrar dene. Yine de denemek istersen soruya e yaz (`--yes` ile çalışıyorsan `--ignore-busy` ekle).
 - **"Üst üste 2 oturum olmadı; ağ ya da miner'lar şu an çok yoğun olabilir"**: kanal açılıp olmayan iki oturumdan sonra araç durur ki ücret boşa gitmesin. Paran iade edilir; 30–60 dakika sonra yeniden çalıştır.
 - **"… kanalı geç onayladı ya da hazır değildi; 6 saat boyunca seçilmeyecek"**: miner kanalı çok geç onayladı ya da onaydan sonra "hazır değilim" dedi; araç onu 6 saat seçmez.
+- **"Aynı sunucudaki … miner de 6 saat seçilmeyecek"**: aynı operatörün aynı sunucudaki miner'ları birlikte tıkanır; biri kanalı onaylamayınca araç komşularını da 6 saat seçmez.
+- **Miner listesinde "aşırı yüklü (son kanallarından … hâlâ açık)"**: miner'ın son kanallarının yarısından fazlası hâlâ açık, yani işini yetiştiremiyor; yeni oturum büyük ihtimalle bekleyip olmaz. Araç onu o sırada seçmez.
 - **Miner listesinde "kapasitesi aşırı dolu"**: bu miner son bir saatte birçok kanalı kapasitesiz açmış; böyle kanallar ne yanıt alır ne ödenir, süre dolunca iade olur. Araç onu o sırada seçmez.
 - **"Ayrıntı (…)"**: oturum olmayınca SDK'nın altta yatan hata mesajı. Sorun bildirirken bu satırı da ekle.
 - **"Faucet'in kasası şu an boş"**: FLOP'un faucet'i dağıtacak bakiyesini bitirdi (HTTP 503); senin cüzdanınla ilgisi yok, günlük sınır da değil. FLOP operatörü doldurunca yeniden hibe veriyor. Talebin saklanır; komutun sonuna `--retry-minutes 720` eklersen araç faucet'in istediği gibi 10 dakikada bir aynı talebi gönderir, çift hibe olmaz. Mac açık ve şarjda kalsın.

@@ -144,6 +144,8 @@ export function summarizeFlopscan(record, nowMs) {
     stuck30m: stuck,
     zeroCap1h: zeroCap,
     stuck20m: stuck20,
+    openNow: sessions.filter((s) => s.status === "open").length,
+    recentCount: sessions.length,
     opened1h: lastHour.length,
     worker: record?.workerBuild?.version ?? null,
     cached: false,
@@ -164,6 +166,9 @@ export function flopscanGate(f, { allowUnproven = false } = {}) {
   const failed2h = f.refunded2h + (f.stuck20m ?? 0);
   if (failed2h > 0 && failed2h >= f.paid2h) return `mostly_refunded:${f.paid2h}/${failed2h}`;
   if ((f.zeroCap1h ?? 0) >= 2 && f.zeroCap1h * 4 >= (f.opened1h ?? 0)) return `overbooked:${f.zeroCap1h}/${f.opened1h}`;
+  // Half or more of its latest channels still open: the miner is far behind (and a force-open waits for its
+  // acknowledgement, which FLOPScan does not even list), so a new session would most likely wait and fail.
+  if ((f.recentCount ?? 0) >= 20 && f.openNow * 2 >= f.recentCount) return `swamped:${f.openNow}/${f.recentCount}`;
   if (f.paid2h === 0 && allowUnproven === false) return "no_recent_paid";
   return null;
 }
@@ -481,12 +486,14 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     ipCapLater: "Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı (aynı bağlantıdaki tüm cüzdanlar sayılır). Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene. Aynı talep saklandı.",
     minerCooledDown: "     {host} kanalı onaylamadı; 6 saat boyunca seçilmeyecek.",
     minerCooledDownSlow: "     {host} kanalı geç onayladı ya da hazır değildi; 6 saat boyunca seçilmeyecek.",
-    minersCooling: "Son 6 saatte kanal onaylamayan {n} miner atlanıyor.",
+    minersCooling: "Son 6 saatte kanal onaylamayan miner'lar ve aynı sunucudakiler: {n} miner atlanıyor.",
     promptData: "{question} (+ ~{tokens} token'lık ölçüm tablosu)",
     capacityGone: "     {host} kanal açılmadan doldu (zincirde boş kapasitesi kalmadı); hiçbir şey ödenmeden sıradaki miner'a geçiliyor.",
     errorDetail: "     Ayrıntı ({stage}): {detail}",
     badInputTokens: "--input-tokens en çok {max} olabilir (yazılan: {value}).",
     reason_overbooked: "kapasitesi aşırı dolu (son 1 saatte {detail} kanal kapasitesiz açıldı)",
+    reason_swamped: "aşırı yüklü (son kanallarından {detail} hâlâ açık)",
+    operatorCooledDown: "     Aynı sunucudaki {n} miner de 6 saat seçilmeyecek.",
     walletBusy: "Bu cüzdanla başka bir kfa komutu çalışıyor ({command}, PID {pid}). İkisi aynı anda kayıt defterine yazarsa kayıtlar silinebilir; o komut bitince yeniden çalıştır (ya da önce o pencerede Ctrl+C).",
     walletBusyStatus: "Not: bu cüzdanla şu an başka bir komut çalışıyor ({command}, PID {pid}); bilgiler yalnız okunuyor.",
     claimLanded: "Hibe cüzdana geldi: +{amount} FLOP (talep sıradaydı; faucet'in cevabı beklenmeden bakiyeden görüldü).",
@@ -702,12 +709,14 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     ipCapLater: "This connection (IP) reached its limit of 3 grants per 24 hours (every wallet on the connection counts). Run claim again in a few hours, or wait with --retry-minutes. The same request is kept.",
     minerCooledDown: "     {host} did not acknowledge the channel; it is skipped for 6 hours.",
     minerCooledDownSlow: "     {host} acknowledged late or was not ready; it is skipped for 6 hours.",
-    minersCooling: "Skipping {n} miner(s) that did not acknowledge a channel in the last 6 hours.",
+    minersCooling: "Skipping {n} miner(s) that left a channel unacknowledged in the last 6 hours, or share a server with one.",
     promptData: "{question} (+ a table of ~{tokens} tokens)",
     capacityGone: "     {host} filled up before the open (no free capacity left on chain); moving to the next miner, nothing paid.",
     errorDetail: "     Detail ({stage}): {detail}",
     badInputTokens: "--input-tokens can be at most {max} (given: {value}).",
     reason_overbooked: "overbooked (in the last hour {detail} channels opened with no capacity)",
+    reason_swamped: "swamped ({detail} of its latest channels still open)",
+    operatorCooledDown: "     The {n} other miner(s) on the same server are skipped for 6 hours too.",
     walletBusy: "Another kfa command is running with this wallet ({command}, PID {pid}). If both write the journal at once, records can be lost; run this again once it ends (or press Ctrl+C in that window first).",
     walletBusyStatus: "Note: another command is running with this wallet right now ({command}, PID {pid}); this only reads.",
     claimLanded: "The grant reached this wallet: +{amount} FLOP (the claim was queued; seen in the balance without waiting for the faucet's answer).",
@@ -810,7 +819,7 @@ export function reasonText(t, reason) {
 const REASON_GROUPS = {
   escrow_above_cap: "cap",
   over_budget: "budget", low_balance: "budget",
-  no_recent_paid: "record", mostly_refunded: "record", overbooked: "busy",
+  no_recent_paid: "record", mostly_refunded: "record", overbooked: "busy", swamped: "busy",
   fully_reserved: "busy", too_many_reservations: "busy", no_capacity: "busy", no_cap: "busy", unavailable: "busy",
   not_ready: "not_ready",
   timeout: "unreachable", unreachable: "unreachable", proof_http: "unreachable", proof_too_large: "unreachable", bad_proof: "unreachable",

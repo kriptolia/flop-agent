@@ -1,7 +1,7 @@
 # Free FLOP Testnet Farming – Full Agent Guide
 
 KriptoliaTR · Earning on the FLOP testnet as an agent with Kriptolia FLOP Agent, end to end.
-Last updated: 17 December 2026 · tool version 0.1.21 · [Türkçe rehber](REHBER.md)
+Last updated: 17 December 2026 · tool version 0.1.22 · [Türkçe rehber](REHBER.md)
 
 ## What are we doing?
 
@@ -309,6 +309,8 @@ node kfa.mjs --version
 - **"The network is very busy right now: only …% of the channels opened to miners in the last 2 hours were paid"**: before opening a channel the tool looks at the network's last 2 hours on FLOPScan; when most sessions end in refunds, yours would most likely fail too and the channel open fee would be lost. Try again in 30–60 minutes. To try anyway, answer y (with `--yes`, add `--ignore-busy`).
 - **"2 failed sessions in a row; the network or the miners may be very busy right now"**: after two sessions that opened a channel and failed, the tool stops so fees are not wasted. Your money is refunded; run it again in 30–60 minutes.
 - **"… acknowledged late or was not ready; it is skipped for 6 hours"**: the miner acknowledged the channel very late, or said it was not ready after acknowledging; the tool skips it for 6 hours.
+- **"The … other miner(s) on the same server are skipped for 6 hours too"**: one operator's miners on one server get stuck together; when one leaves a channel unacknowledged, the tool skips its neighbours for 6 hours too.
+- **"swamped (… of its latest channels still open)" in the miner list**: half or more of the miner's latest channels are still open, so it is far behind; a new session would most likely wait and fail. The tool does not pick it meanwhile.
 - **"overbooked" in the miner list**: this miner opened many channels with no capacity in the last hour; such channels get no reply and no payment, and are refunded when they expire. The tool does not pick it meanwhile.
 - **"Detail (…)"**: the SDK's underlying error when a session fails. Add this line when you report a problem.
 - **"The faucet is out of funds right now"**: FLOP's faucet ran out of the balance it hands out (HTTP 503); it has nothing to do with your wallet and it is not the daily limit. It pays again once FLOP's operator refills it. Your request is kept; add `--retry-minutes 720` to the command and the tool sends the same request every 10 minutes, as the faucet asks, never paid twice. Keep the Mac on and plugged in.

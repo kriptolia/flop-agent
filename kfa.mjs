@@ -21,7 +21,7 @@ import {
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.21";
+export const VERSION = "0.1.22";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
@@ -558,9 +558,30 @@ function loadCooldowns() {
   }
 }
 
-function rememberCooldown(address) {
+/**
+ * The server behind an endpoint: the IP of an sslip.io / nip.io name or a bare IP, else the host's last two labels.
+ * One operator's miners on one server fail together: a miner there that left a channel unacknowledged, acknowledged
+ * late or was not ready puts its neighbours out for the same time.
+ */
+export function serverOf(endpoint) {
+  let host;
+  try {
+    host = new URL(endpoint).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const named = /(\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3})\.(?:sslip|nip)\.io$/.exec(host);
+  if (named) return `server:${named[1]}`;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return `server:${host.replaceAll(".", "-")}`;
+  const labels = host.split(".");
+  return labels.length >= 2 ? `server:${labels.slice(-2).join(".")}` : null;
+}
+
+function rememberCooldown(address, endpoint) {
   const live = loadCooldowns();
   live.set(address, deps.now() + MINER_COOLDOWN_MS);
+  const server = endpoint ? serverOf(endpoint) : null;
+  if (server !== null) live.set(server, deps.now() + MINER_COOLDOWN_MS);
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(`${cooldownFile()}.tmp`, JSON.stringify(Object.fromEntries(live), null, 2), { mode: 0o600 });
   renameSync(`${cooldownFile()}.tmp`, cooldownFile());
@@ -1615,9 +1636,18 @@ async function cmdSpend(opts, t, lang) {
     const cooldown = new Set();
     // Miners that left a force-open unacknowledged in an earlier run sit out their time (MINER_COOLDOWN_MS).
     const cooling = loadCooldowns();
-    const coolingHere = candidates.filter((c) => cooling.has(c.address)).length;
+    const isCooling = (c) => cooling.has(c.address) || cooling.has(serverOf(c.endpoint));
+    const coolingHere = candidates.filter(isCooling).length;
     if (coolingHere > 0) log(t("minersCooling", { n: coolingHere }));
-    for (const c of candidates) if (cooling.has(c.address)) cooldown.add(c.address);
+    for (const c of candidates) if (isCooling(c)) cooldown.add(c.address);
+    // Neighbours on the server of a miner that just failed that way sit out too, in this run as in later ones.
+    const coolServer = (c) => {
+      const server = serverOf(c.endpoint);
+      if (server === null) return;
+      const near = candidates.filter((x) => x.address !== c.address && serverOf(x.endpoint) === server && cooldown.has(x.address) === false);
+      for (const x of near) cooldown.add(x.address);
+      if (near.length > 0) log(t("operatorCooledDown", { n: near.length }));
+    };
     let spent = 0n;
     const runEntries = []; // this run's channels, to tell network fees from escrow still locked
     let settled = 0;
@@ -1769,7 +1799,7 @@ async function cmdSpend(opts, t, lang) {
         if (diag?.recovery) log(t("sdkRecovery", { code: diag.recovery.code, outcome: diag.recovery.outcome }));
         // What lay under the SDK's summary (the session's own failure, then the recovery's), for the record and the user.
         const inner = (Array.isArray(error?.cause?.errors) ? error.cause.errors : error?.cause ? [error.cause] : [])
-          .map((e) => String(e?.message ?? e)).filter((m) => m !== "" && m !== message);
+          .map((e) => String(e?.message ?? e).replace(/\s+/g, " ").trim()).filter((m) => m !== "" && m !== message);
         const detail = inner.join(" | ").slice(0, 400);
         if (detail !== "" || diag?.failure) {
           log(t("errorDetail", { stage: diag?.failure ? `${diag.failure.stage}/${diag.failure.code}` : "-", detail: detail.slice(0, 300) || "-" }));
@@ -1784,11 +1814,13 @@ async function cmdSpend(opts, t, lang) {
         const notReady = /model identity mismatch or not ready|enclave key or miner mismatch/i.test(`${message} ${detail}`);
         const slowAck = typeof entry.openSeenAt === "string" && Date.parse(entry.openSeenAt) - Date.parse(entry.createdAt) >= SLOW_ACK_MS;
         if (neverAcked) {
-          rememberCooldown(chosen.address);
+          rememberCooldown(chosen.address, chosen.endpoint);
           log(t("minerCooledDown", { host: hostOf(chosen.endpoint) }));
+          coolServer(chosen);
         } else if (notReady || slowAck) {
-          rememberCooldown(chosen.address);
+          rememberCooldown(chosen.address, chosen.endpoint);
           log(t("minerCooledDownSlow", { host: hostOf(chosen.endpoint) }));
+          coolServer(chosen);
         }
         if (message.includes("open submission outcome unknown")) log(t("openUnknown"));
         const causes = [message, error?.cause?.message, ...(Array.isArray(error?.cause?.errors) ? error.cause.errors.map((e) => e?.message) : [])];
