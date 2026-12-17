@@ -13,7 +13,7 @@ FLOP Testnet'te kendi cüzdanınla doğrulanmış inference satın alan küçük
 - **Resmi `@flop-labs/sdk` ile öder.** Doğrudan kanal (force-open) açılır, yanıt doğrulanınca ödeme kesinleşir.
 - **Takılırsa parayı kendisi geri alır.** Her kanal gönderilmeden önce kayıt defterine yazılır. Oturum takılırsa süre dolunca iade gönderilir (`timeout` / `expireForceOpen`); itiraz süresindeki ödeme kesinleştirilir (`finalize`).
 - **Sınırlarla çalışır.** Bütçe, oturum başı ödeme ve oturum sayısı sınırı; üst üste 3 hatada durur, hata veren miner'ı aynı çalıştırmada bir daha seçmez.
-- **Faucet hibesini ister.** İlk seferde 1 FLOP; sonra son hibeden beri ödediğinin 2 katı, en az 10 FLOP (arada en az 0,425 FLOP ödemenin kesinleşmesi yeter, 24 saat beklemek gerekmez).
+- **Faucet hibesini ister.** İlk seferde 5 FLOP; sonra son hibeden beri ödediğinin 2 katı, en az 10 FLOP (cüzdan başına 24 saatte en çok 100 FLOP) (arada en az 0,425 FLOP ödemenin kesinleşmesi yeter, 24 saat beklemek gerekmez).
 
 ### Gerekenler
 
@@ -54,7 +54,7 @@ node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait
 - `--budget`: bu çalıştırmada miner'lara ödenecek toplam (varsayılan 0.2 FLOP).
 - `--per-session`: oturum başına ödeme (varsayılan 0.05). Miner daha fazlasını istiyorsa o kadar ödenir: zincirdeki kanal açma alt sınırı, miner'ın son 2 saatte ödeme aldığı en küçük tutar ya da reddederken söylediği en az tutar (araç bunu 24 saat hatırlar). İstenen tutar `--max-per-session` (varsayılan 0.5, en az `--per-session` kadar) üstündeyse miner atlanır.
 - Kanal açma ücreti oturum başına sabit (16 Aralık'ta ~100 katta ~0,85 FLOP), faucet hibesi ise ödenen toplamdan hesaplanır: ücretler yüksekken 3–6 FLOP'luk oturumlar daha verimli (`--per-session 3 --max-per-session 6 --max-tokens 1024`). 16 Aralık'ta miner'ların çoğu 2,5–5,5 FLOP istiyordu, en ucuzu ~1,2. Sınırın altında uygun miner yoksa araç en uygun miner'ı ve gereken sınırı yazar (ör. `--max-per-session 7.2`).
-- Yeni cüzdan: ilk hibe 1 FLOP; sonraki hibe için önceki hibeden sonra en az 0,5 FLOP'luk kesinleşmiş ödeme gerekir (miner'a geçen 0,425). İlk oturum için `--per-session 0.6 --budget 0.6 --sessions 1`. Ağ ücreti yüksekken 1 FLOP buna yetmez (kanal açma ve iade payı); araç "Bakiye yetersiz" der, ücret düşünce tekrar dene.
+- Yeni cüzdan: ilk hibe 5 FLOP; sonraki hibe için önceki hibeden sonra en az 0,5 FLOP'luk kesinleşmiş ödeme gerekir (miner'a geçen 0,425). İlk oturum için `--per-session 0.6 --max-per-session 2.5 --budget 2.5 --sessions 1`: 100 katta bile kanal açma ve iade payından sonra ~2,8 FLOP kalır. Cüzdan başına 24 saatte en çok 100 FLOP hibe alınır; günde ~50 FLOP harcamak bu hakkı doldurur.
 - İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir (sakin zamanda oturum başına ~0,01–0,05 FLOP; 14–16 Aralık'ta 85–100 katta kanal açma ~0,73–0,85 FLOP, oturum olmazsa iade ~0,66–1,35 FLOP daha). `spend` başlamadan bu iki ücreti yazar, özet satırında ödenen ağ ücretini gösterir; kanal açma ücreti ödemenin dörtte birini geçerse uyarır, `--yes` ile çalışırken o zaman başlamaz (`--ignore-fees` ile geçilir) ve çalışma sırasında ücretler yükselirse sonraki oturumu açmadan durur.
 
 ### Kayıt defteri
@@ -79,7 +79,7 @@ node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait
 - **"FLOP ağına bağlanılamadı"**: herkese açık RPC çok yavaş ya da yanıt vermiyor. Araç ~5 dakika boyunca kendisi tekrar dener; yine olmazsa birkaç dakika sonra komutu yeniden çalıştır.
 - **Ağ koptu**: araç 15 dakikaya kadar yeniden bağlanmayı bekler ve devam eder (bir kanalın iadesi beklenirken bir saate kadar; ağ gelince iadeyi kendisi gönderir); daha uzun sürerse "bağlantı uzun süredir yok" yazıp durur. Kayıt defteri her şeyi tutar; `status` bekleyen kanalları, `recover` yapılacak işlemi gösterir. Ağ düzelince önce `recover --wait`, sonra yeniden `spend`.
 - **"Ağ ücreti çarpanı şu an …x. 50 katın üstünde harcamayı tavsiye etmiyoruz"**: ağ çok yoğun. Beklemek daha iyi; yine de harcamak istersen soruya `e` yaz (`--yes` ile çalışıyorsan `--max-fee-multiplier 100`). Ücret voucher'a da faucet hibesine de sayılmaz.
-- **Faucet hibe vermiyor**: araç nedenini yazar: önceki hibeden sonra en az 0,425 FLOP kesinleşmiş ödeme yok (önce bir oturum tamamla), cüzdanın 24 saatlik 1000 FLOP sınırı doldu (bir sonraki talep saati, yerel saatle) ya da faucet'in ortak günlük sınırı doldu. Ödemesi itiraz süresinde bekleyen oturumları `status` ayrıca gösterir; `claim` süre dolunca onları kendisi kesinleştirir.
+- **Faucet hibe vermiyor**: araç nedenini yazar: önceki hibeden sonra en az 0,425 FLOP kesinleşmiş ödeme yok (önce bir oturum tamamla), cüzdanın 24 saatlik 100 FLOP sınırı doldu (araç mesajında hâlâ eski sayı, 1000, yazıyor) (bir sonraki talep saati, yerel saatle) ya da faucet'in ortak günlük sınırı doldu. Ödemesi itiraz süresinde bekleyen oturumları `status` ayrıca gösterir; `claim` süre dolunca onları kendisi kesinleştirir.
 
 ### Güvenlik ve şeffaflık
 
@@ -97,7 +97,7 @@ A small command-line tool that buys verified inference on FLOP Testnet from your
 - **Pays with the official `@flop-labs/sdk`.** A direct channel (force-open) is opened and the payment settles once the reply is verified.
 - **Gets your money back when a session gets stuck.** Every channel is journaled before it is submitted. A stuck channel is refunded as soon as the chain allows it (`timeout` / `expireForceOpen`); a payment in its challenge window is finalized (`finalize`).
 - **Works within limits.** Budget, payment per session and session count; it stops after 3 failures in a row and does not pick a failed miner again in the same run.
-- **Asks the faucet for the agent grant.** 1 FLOP on the first claim; then twice what you paid since the last grant, at least 10 FLOP (0.425 FLOP of settled payments in between is enough; no 24-hour wait).
+- **Asks the faucet for the agent grant.** 5 FLOP on the first claim; then twice what you paid since the last grant, at least 10 FLOP (at most 100 FLOP per wallet in 24 hours) (0.425 FLOP of settled payments in between is enough; no 24-hour wait).
 
 ### Requirements
 
@@ -138,7 +138,7 @@ node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait --lang 
 - `--budget`: the most paid to miners in this run (default 0.2 FLOP).
 - `--per-session`: payment per session (default 0.05). When a miner asks more, that much is paid: the on-chain force-open floor, the smallest escrow it was paid for in the last 2 hours, or the minimum it named when it refused a session (remembered for 24 hours). A miner asking more than `--max-per-session` (default 0.5, at least `--per-session`) is skipped.
 - The channel open fee is the same for every session (~0.85 FLOP at ~100x on 16 December), while the faucet grant is worked out from the total paid: while fees are high, sessions of 3–6 FLOP pay off better (`--per-session 3 --max-per-session 6 --max-tokens 1024`). On 16 December most miners asked 2.5–5.5 FLOP, the cheapest ~1.2. When none fits under the cap, the tool names the cheapest miner and the cap it needs (e.g. `--max-per-session 7.2`).
-- New wallet: the first grant is 1 FLOP; the next grant needs at least a 0.5 FLOP settled payment since the previous one (0.425 of it to the miner). For the first session use `--per-session 0.6 --budget 0.6 --sessions 1`. While network fees are high, 1 FLOP is not enough for it (channel open and refund reserve); the tool says "Balance too low", so try again once fees fall.
+- New wallet: the first grant is 5 FLOP; the next grant needs at least a 0.5 FLOP settled payment since the previous one (0.425 of it to the miner). For the first session use `--per-session 0.6 --max-per-session 2.5 --budget 2.5 --sessions 1`: even at 100x, ~2.8 FLOP is left after the channel open and the refund reserve. At most 100 FLOP of grants per wallet in 24 hours; spending ~50 FLOP a day fills that allowance.
 - Fees are not part of the budget and change with network load (~0.01–0.05 FLOP per session when calm; on 14–16 December at 85–100x a channel open cost ~0.73–0.85 FLOP, a refund when a session failed ~0.66–1.35 FLOP more). `spend` shows both before it starts and the network fees paid in its summary; if the channel open costs more than a quarter of the payment it warns, does not start under `--yes` (`--ignore-fees` overrides), and stops before the next session if fees rise during a run.
 
 ### Journal
@@ -163,7 +163,7 @@ node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait --lang 
 - **A session got stuck**: the tool waits (~20–25 min) and submits the refund itself. If you closed the window, run `recover --wait` later.
 - **The network dropped**: the tool waits up to 15 minutes for the connection to come back and goes on (up to an hour while a channel waits for its refund, which it then sends itself); if it takes longer it says "No connection to the FLOP network for a long time" and stops. The journal keeps everything; `status` lists pending channels, `recover` shows what can be done. Once the network is back, run `recover --wait` first, then `spend` again.
 - **"The network fee multiplier is …x right now. We do not recommend spending above 50x"**: the network is very busy. Waiting is better; to spend anyway, answer y (with `--yes`, add `--max-fee-multiplier 100`). Fees earn no vouchers and do not count toward the faucet grant.
-- **The faucet gives no grant**: the tool says why: less than 0.425 FLOP of settled payments since the last grant (finish a session first), the wallet's 1000 FLOP 24-hour limit is reached (next claim time, in your local time), or the faucet's shared daily cap is used up. `status` shows payments still in their challenge window apart; `claim` finalizes them once the window ends.
+- **The faucet gives no grant**: the tool says why: less than 0.425 FLOP of settled payments since the last grant (finish a session first), the wallet's 100 FLOP 24-hour limit is reached (the tool's message still shows the old 1000) (next claim time, in your local time), or the faucet's shared daily cap is used up. `status` shows payments still in their challenge window apart; `claim` finalizes them once the window ends.
 
 ### Security and transparency
 

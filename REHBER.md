@@ -1,12 +1,12 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 16 Aralık 2026 · araç sürümü 0.1.19 · [English guide](GUIDE.md)
+Son güncelleme: 17 Aralık 2026 · araç sürümü 0.1.19 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
 - FLOP testnet'inde 30 Kasım 2026'dan (blok 448.897) beri yapılan iş, genesis airdrop'a sayılıyor. Agent'lar için sayılan, inference için miner'lara ödedikleri FLOP.
-- FLOP'u faucet ücretsiz veriyor: ilk talepte 1 FLOP, onunla (ağ ücreti düşükken) bir oturum yaparsın. Sonraki her talepte son hibeden beri bağımsız miner'lara ödediğinin 2 katı gelir, en az 10 FLOP (cüzdan başına 24 saatte en çok 1000 FLOP). Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşince 24 saat beklemeden yeniden talep edebilirsin.
+- FLOP'u faucet ücretsiz veriyor: ilk talepte 5 FLOP, onunla bir oturum yaparsın. Sonraki her talepte son hibeden beri bağımsız miner'lara ödediğinin 2 katı gelir, en az 10 FLOP (cüzdan başına 24 saatte en çok 100 FLOP). Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşince 24 saat beklemeden yeniden talep edebilirsin.
 - Kriptolia FLOP Agent bu harcamayı senin yerine yapar:
   - En boştaki çalışan miner'ı kendisi bulur (FLOPScan'deki son ödemeler ve iadeler, kuyruk, miner'ın imzalı kanıtı, zincirdeki kapasite).
   - Miner'ın istediği tutarı öder; yanıt doğrulanınca ödeme kesinleşir.
@@ -24,7 +24,7 @@ Mac (Terminal):
 cd ~/Downloads/flop-agent-main
 npm install
 node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --max-per-session 2.5 --budget 2.5 --sessions 1
 ```
 
 Windows: zip'i açtıktan sonra `kfa.mjs` dosyasının olduğu klasörü aç (Windows klasörü iç içe açar, genelde `flop-agent-main\flop-agent-main`). Pencerenin üstündeki adres çubuğuna tıkla, `cmd` yaz, Enter'a bas. Açılan Komut İstemi'nde:
@@ -32,10 +32,10 @@ Windows: zip'i açtıktan sonra `kfa.mjs` dosyasının olduğu klasörü aç (Wi
 ```
 npm install
 node kfa.mjs claim --keystore %USERPROFILE%\Downloads\flop-wallet-XXXX.json
-node kfa.mjs spend --keystore %USERPROFILE%\Downloads\flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
+node kfa.mjs spend --keystore %USERPROFILE%\Downloads\flop-wallet-XXXX.json --per-session 0.6 --max-per-session 2.5 --budget 2.5 --sessions 1
 ```
 
-`flop-wallet-XXXX.json` yerine kendi dosyanın adını yaz. Bu ilk tur: 1 FLOP'luk ilk hibeyle 0,6 FLOP'luk bir oturum. Ağ ücreti yüksekken 1 FLOP buna yetmez; araç "Bakiye yetersiz" der ve hiçbir şey harcamaz (5. adım). Ödeme kesinleşince 6. adımla yeniden FLOP alıp devam edersin. Ayrıntılar aşağıda.
+`flop-wallet-XXXX.json` yerine kendi dosyanın adını yaz. Bu ilk tur: 5 FLOP'luk ilk hibeyle bir oturum (miner'ın istediği kadar, en az 0,6 en çok 2,5 FLOP; 5. adım). Ödeme kesinleşince 6. adımla yeniden FLOP alıp devam edersin. Ayrıntılar aşağıda.
 
 ## 0. Gerekenler (10 dakika)
 
@@ -114,7 +114,7 @@ node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
 (Windows'ta yol: `%USERPROFILE%\Downloads\flop-wallet-XXXX.json`)
 
 - DID parolanı sorar; yazarken ekranda hiçbir şey görünmez (normal), yazıp Enter'a bas.
-- İlk talepte 1 FLOP gelir. Sonraki talepler için önceki hibeden sonra bağımsız miner'lara en az 0,425 FLOP ödemenin kesinleşmiş olması yeter; 24 saat beklemek gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP. Cüzdan başına 24 saatte en çok 1000 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe.
+- İlk talepte 5 FLOP gelir. Sonraki talepler için önceki hibeden sonra bağımsız miner'lara en az 0,425 FLOP ödemenin kesinleşmiş olması yeter; 24 saat beklemek gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP. Cüzdan başına 24 saatte en çok 100 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe.
 - Faucet talebi sıraya alırsa ("Talep faucet'in sırasında") araç hibe gelene kadar bekler. Faucet'in kapasitesi doluysa aynı talebi birkaç kez yeniden gönderir. Hiçbir şey iki kez ödenmez.
 - Terminal kullanmak istemezsen aynı talebi DID Studio'nun 3. adımından da yapabilirsin. İki yoldan birini kullan.
 
@@ -135,10 +135,10 @@ node kfa.mjs miners --max-per-session 6
 ## 5. Harca: ilk oturum
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --max-per-session 2.5 --budget 2.5 --sessions 1
 ```
 
-- Neden 0,6 FLOP? Faucet bir sonraki hibe için önceki hibeden sonra en az 0,5 FLOP'luk kesinleşmiş ödeme ister (miner'a geçen kısmı 0,425 FLOP); 0,6 küçük bir pay bırakır. 1 FLOP'luk ilk hibeden kanal açma ücreti ve oturum olmazsa iade payı da ayrılır, bu yüzden ilk oturum yalnız ağ ücreti düşükken açılır (araç "Ağ ücreti şu an" satırında gösterir; kanal açma ~0,15 FLOP'un altındayken). Ücret yüksekse araç "Bakiye yetersiz … gerekir" der ve hiçbir şey harcamaz; birkaç saat sonra tekrar dene. 0,6 FLOP'a razı miner yoksa araç en ucuzunu yazar; o tutar bakiyeni aşıyorsa beklemek gerekir. 16 Aralık'ta ücret çarpanı ~100 kat ve en ucuz miner ~1,2 FLOP istiyordu: yeni cüzdanlar için şimdilik bekleme dönemi.
+- Neden bu sayılar? Faucet bir sonraki hibe için önceki hibeden sonra en az 0,5 FLOP'luk kesinleşmiş ödeme ister (miner'a geçen kısmı 0,425 FLOP); `--per-session 0.6` bunu küçük bir payla karşılar. Miner daha fazlasını isterse araç 2,5 FLOP'a kadar öder (17 Aralık'ta en ucuz miner'lar ~1,2 FLOP istiyordu). 5 FLOP'luk ilk hibeden kanal açma ücreti ve oturum olmazsa iade payı da ayrılır: ücret çarpanı en fazla 100 kat, orada bu ikisi ~2,2 FLOP tutar, oturuma ~2,8 FLOP kalır. Bakiye yine de yetmezse araç "Bakiye yetersiz … gerekir" der ve hiçbir şey harcamaz. Sonraki hibe en az 10 FLOP.
 - Önce parolanı, sonra planı gösterip "Başlansın mı? (e/h)" diye sorar. `e` yaz, Enter.
 - Araç miner'ı seçer, kanalı açar, kısa bir soru sorar ve yanıtı doğrular. Başarılı bir oturum 2–10 dakika sürer; dakikada bir durum satırı yazar.
 - Sonunda "Tamam ✓ ödeme kesinleşti" ve bir özet görürsün.
@@ -155,11 +155,11 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 3 
 
 10 FLOP'luk hibeyle bu komut 3–6 FLOP'luk bir ya da iki oturum açar; bakiyenin ~4 FLOP'u ağ ücretleri ve olası bir iade için kalır. Bakiye büyüdükçe `--budget`'ı bakiyenin ~üçte ikisi yap (7. adımdaki örnekler).
 
-Rutin: `claim`, sonra `spend`, sonra yine `claim`. Cüzdan başına 24 saatte en çok 1000 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe alınır.
+Rutin: `claim`, sonra `spend`, sonra yine `claim`. Cüzdan başına 24 saatte en çok 100 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe alınır. Günde ~50 FLOP harcamak 100 FLOP'luk hakkı doldurur; fazlası hibeyi büyütmez, yalnız voucher getirir.
 
 Hibe gelmiyorsa sırayla bak:
 1. Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşti mi? `status` ödemesi henüz kesinleşmemiş oturumları ayrıca gösterir; `claim` süre dolunca onları kendisi kesinleştirir.
-2. 24 saatlik sınırlardan birine ulaştın mı (cüzdan başına 1000 FLOP, bağlantı başına 3 hibe)? Araç bir sonraki talep saatini senin saatinle yazar.
+2. 24 saatlik sınırlardan birine ulaştın mı (cüzdan başına 100 FLOP, bağlantı başına 3 hibe)? Araç bir sonraki talep saatini senin saatinle yazar.
 3. Faucet meşgul mü? O zaman sabırlı modu kullan (3. adım).
 
 ## 7. Ayarları kendine göre değiştir
@@ -185,7 +185,7 @@ Bir şeyi yanlış yazarsan araç hiç para harcamadan durur ve neyin yanlış o
 | Seçenek | Ne yapar | Önerimiz |
 |---|---|---|
 | `--per-session` | Oturum başına ödemek istediğin en az tutar | 3 (ilk oturumda 0.6) |
-| `--max-per-session` | Oturum başına en çok; daha fazlasını isteyen miner atlanır (en az `--per-session` kadar) | 6 |
+| `--max-per-session` | Oturum başına en çok; daha fazlasını isteyen miner atlanır (en az `--per-session` kadar) | 6 (ilk oturumda 2.5) |
 | `--budget` | Bu çalıştırmada miner'lara ödenecek toplam | bakiyenin ~üçte ikisi |
 | `--sessions` | En çok kaç oturum açılacağı | bütçeye göre (ör. 2–5) |
 | `--max-tokens` | Yanıt uzunluğu (token); uzun yanıt, oturumda daha çok gerçek iş demek | 1024 |
@@ -201,10 +201,10 @@ Nasıl birlikte çalışırlar: Araç her miner'ın istediği tutarı öğrenir.
 
 Dosya adını kendi dosyanla değiştirip olduğu gibi kullan (Windows'ta yol `%USERPROFILE%\Downloads\flop-wallet-XXXX.json`).
 
-Yeni cüzdan, ilk oturum (1 FLOP'luk ilk hibe; ağ ücreti düşükken, 5. adım):
+Yeni cüzdan, ilk oturum (5 FLOP'luk ilk hibe, 5. adım):
 
 ```
-node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --budget 0.6 --sessions 1
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 0.6 --max-per-session 2.5 --budget 2.5 --sessions 1
 ```
 
 Önerilen, ~10 FLOP bakiye: 3–6 FLOP'luk oturumlar, toplam 6 FLOP:
@@ -285,7 +285,7 @@ node kfa.mjs --version
 - **"İade için bekleniyor"**: miner yanıt vermedi; araç süre dolunca parayı geri alır. Pencereyi kapatma.
 - **"Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı"**: araç kanalı izler; miner öderse oturum sayılır, ödemezse para iade edilir. Kanal kapanıp ödeme FLOPScan'de henüz görünmüyorsa araç bunu yazar; ödeme sonradan görünürse bir sonraki `status`, `claim` ya da `spend` oturumu tamam sayar.
 - **"Faucet vermedi"**: önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşmemiş ya da 24 saatlik sınırlardan birine ulaşılmış olabilir. Bir oturum tamamla, sonra yeniden dene.
-- **"Bu cüzdan 24 saatlik sınırına ulaştı"**: bu cüzdan son 24 saatte 1000 FLOP'luk sınıra ulaştı. Araç bir sonraki talep saatini senin saatinle yazar; o saatten sonra `claim`'i yeniden çalıştır.
+- **"Bu cüzdan 24 saatlik sınırına ulaştı"**: bu cüzdan son 24 saatte 100 FLOP'luk sınıra ulaştı (FLOP sınırı 17 Aralık'ta 1000'den 100'e indirdi; araç bu mesajda hâlâ eski sayıyı yazıyor, sonraki sürümde düzelecek). Araç bir sonraki talep saatini senin saatinle yazar; o saatten sonra `claim`'i yeniden çalıştır.
 - **"Faucet hibe vermedi: … en az 0,425 FLOP kesinleşmiş ödeme görünmüyor"**: önceki hibeden sonra yeterli kesinleşmiş ödeme yok. Önce `spend` ile bir oturum tamamla (yarım kalan varsa `recover --wait`), sonra `claim`.
 - **"… oturumun ödemesi henüz kesinleşmedi"**: miner kapanışı imzalamadığı için ödeme itiraz süresinde bekliyor. Süre dolunca bir sonraki `claim` ya da `spend` bunu kendisi kesinleştirir; beklemek istersen `recover --wait`.
 - **"Faucet'in herkes için ortak günlük sınırı doldu"**: faucet'in toplam günlük bütçesi bitti; senin cüzdanınla ilgisi yok. Yazılan saatten sonra `claim`'i yeniden çalıştır; araç aynı talebi gönderir.
