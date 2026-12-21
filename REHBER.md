@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 17 Aralık 2026 · araç sürümü 0.1.22 · [English guide](GUIDE.md)
+Son güncelleme: 20 Aralık 2026 · araç sürümü 0.1.24 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -189,12 +189,14 @@ Bir şeyi yanlış yazarsan araç hiç para harcamadan durur ve neyin yanlış o
 | `--budget` | Bu çalıştırmada miner'lara ödenecek toplam | bakiyenin ~üçte ikisi |
 | `--sessions` | En çok kaç oturum açılacağı | bütçeye göre (ör. 2–5) |
 | `--input-tokens` | Her oturumda gönderilen ölçüm tablosunun uzunluğu (token); hesaplamanın, yani voucher'ın çoğu buradan gelir | yazma (varsayılan 16000, en çok 30000) |
-| `--max-tokens` | Yanıt uzunluğu (token) | yazma (varsayılan 1024) |
+| `--max-tokens` | Yanıt uzunluğu (token) | yazma (varsayılan 1024; `--turns` ile 256) |
+| `--turns` | Çok turlu oturum: tek kanalda tablo ve ardından yaklaşık bu kadar soru-cevap (2–40); aşağıda | isteğe bağlı (ör. 5) |
 | `--model` | Yalnız bu modeli sunan miner'lar (ör. `qwen/qwen3-14b`); büyük model token başına daha çok hesaplama | isteğe bağlı |
 | `--claim` | Bakiye azalınca faucet'ten kendisi ister (değer almaz) | isteğe bağlı |
 | `--yes` | "Başlansın mı?" diye sormadan başlar (değer almaz) | isteğe bağlı |
 | `--ignore-fees` | Ağ ücretleri yüksekken de harcar (değer almaz) | kullanma |
 | `--ignore-busy` | Ağ çok yoğunken, yani oturumların çoğu iadeyle biterken de başlar (değer almaz) | kullanma |
+| `--rpc` | Bağlanılacak RPC ucu. Yazmazsan araç resmî ucu (wss://testnet.flop.network) dener, yanıt vermezse topluluk uçlarına (PublicNode, RubyNodes) geçer; yazarsan yalnız o kullanılır | yazma |
 | `--lang en` | İngilizce çıktı | — |
 
 Nasıl birlikte çalışırlar: Araç her miner'ın istediği tutarı öğrenir. İstenen tutar `--per-session`'dan azsa yine `--per-session` kadar öder; fazlaysa `--max-per-session`'a kadar öder; daha fazlasını isteyen miner'ı atlar. `--max-per-session` yazmazsan ya da `--per-session`'dan küçük yazarsan sınır `--per-session` olur (`--per-session 2` tek başına 2 FLOP'luk oturum demek). `--budget` dolunca ya da `--sessions` sayısına ulaşınca durur.
@@ -235,10 +237,30 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 2 
 
 - Voucher nasıl yazılıyor? 16 Aralık'taki ağ yükseltmesinden beri (FLOP 17 Aralık'ta duyurdu) voucher, işlenen hesaplamaya göre: işlenen G_n × sabit fiyat (0,00000002), en fazla ödediğin tutar kadar. Örnek: 16 Aralık akşamı, yükseltmeden sonra 3 FLOP'luk, kısa yanıtlı bir oturum 2.809 G_n işledi ve 0,000056 voucher yazdı. Oturum tutarını büyütmek voucher'ı artırmaz, yalnız faucet hibesini büyütür (ödemenin 2 katı, günde en çok 100 FLOP). Voucher'ı artıran: daha çok oturum, uzun girdi ve daha büyük model (token başına 14B ~30, 8B ~17, 4B ~9 G_n). Miner'ın okuduğu (girdi) token da yazdığı token kadar hesaplama sayılır ve çok daha hızlı işlenir. FLOP, eski voucher'ları da bu formüle göre yeniden hesaplayacağını duyurdu. Araç her oturumda ve özette işlenen hesaplamayı ve yaklaşık voucher'ı yazar.
 - Neden 2 FLOP? Kanal açma ücreti her oturumda aynı (17 Aralık'ta ~0,65 FLOP). Faucet ödediğinin 2 katını verdiği için 2 FLOP'luk oturum hibeyle kendi ücretini karşılar ve FLOP kazandırır; daha küçük tutarı miner'ların çoğu kabul etmiyor (17 Aralık'ta en ucuzları ~1,2 FLOP istiyordu). Günde 100 FLOP'luk hibe hakkı ~25 oturuma yeter.
-- Uzun girdi (0.1.21): araç her oturumda ~16 bin token'lık bir ölçüm tablosu (uydurma günlük hava verisi, her oturumda farklı) gönderir ve ayrıntılı bir analiz ister; yanıt en çok 1024 token. 14B bir miner'da bu, oturum başına yaklaşık 600 bin G_n (~0,012 voucher) eder; 0.1.20'nin sorusu 3–30 bin G_n getiriyordu. Tablo, miner'ın kanal hızına ve modelin bağlam sınırına göre kısalabilir (ekranda yazar). Değiştirmek için `--input-tokens` (0 = tablo yok, kısa soru). `--prompt "…"` ile kendi sorunu verirsen tablo gönderilmez.
+- Uzun girdi (0.1.21): araç her oturumda ~16 bin token'lık bir ölçüm tablosu (uydurma günlük hava verisi, her oturumda farklı) gönderir ve ayrıntılı bir analiz ister; yanıt en çok 1024 token. 17 Aralık'ta 14B miner'larda iki oturum 2'şer FLOP'la 623 ve 624 bin G_n işledi (~0,0125 voucher); kısa soruyla bu 3–30 bin G_n'di. Tablo, miner'ın kanal hızına ve modelin bağlam sınırına göre kısalabilir (ekranda yazar). Değiştirmek için `--input-tokens` (0 = tablo yok, kısa soru). `--prompt "…"` ile kendi sorunu verirsen tablo gönderilmez.
 - Araç senin sınırını aşmaz; miner daha azını isterse yine `--per-session` kadar öder. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir).
 - İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat. 12 Aralık'tan beri çarpan gün içinde sık sık 50 katı geçiyor; 14–16 Aralık'ta çoğunlukla 95–100 kattaydı. Ücretin büyük kısmı kanal açma işleminden gelir; bu işlem ağırdır: 14 Aralık'ta 85–99 katta her oturumda ~0,73–0,84 FLOP tuttu, oturum olmazsa iade işlemi ~0,66–1,35 FLOP daha (kapanışı miner gönderir). Araç harcamaya başlamadan bu iki ücreti yazar, özet satırında da o çalıştırmada ödenen ağ ücretini gösterir. 50 katın üstünde harcamayı tavsiye etmiyoruz: araç o zaman kanal açma ve iade ücretini yazar ve "Yine de devam edilsin mi?" diye sorar; `e` dersen o çalıştırmada 100 kata kadar harcar. `--yes` ile çalışırken 50 katın üstünde harcamaz; yine de harcamak için komutun sonuna `--max-fee-multiplier 100` ekle. Ücret voucher'a da faucet hibesine de sayılmaz. Kanal açma ücreti ödemenin dörtte birini geçerse araç uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
 - Bir oturuma ödediğin tutarın ~%85'i miner'a, kalanı ağın validator ve denetim ücretlerine gider. Araç özette ödediğin tutarın tamamını "Harcanan" diye gösterir.
+
+### Çok turlu oturum (`--turns`, 0.1.24)
+
+Tek sorulu oturumda kanalın ödediğin hesaplama hakkının ancak küçük bir kısmı kullanılıyor. Çok turlu oturumda araç tek kanal açar, önce kısa bir selam, sonra ölçüm tablosunu ve ardından aynı tablo hakkında art arda sorular gönderir. `--turns` kadar turdan sonra kanalı kapatıp işi ödetir; daha çok iş için `--sessions`'ı artır.
+
+```
+node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --turns 5 --max-per-session 2 --budget 8 --sessions 5
+```
+
+- Neden 5 tur? Bir tur miner tarafında kesilirse o oturumun bütün işi ödenmeden kalıyor (aşağıda "Risk"). Ağ yoğunken (20 Aralık) kabaca her 7 turdan biri kesildi; işi 5 turda bir ödetmek kaybı sınırlıyor. Ağ sakinken `--turns`'ü artırabilirsin.
+
+- Ödeme ne kadar? Bu kanalın ödemesi miner'ın kanal hızına ve pencereye göre zincirde hesaplanır (kanal hızı × pencere × tarife) ve oturum kapanınca tamamı ödenir. Araç pencereyi istediğin tur sayısına göre seçer: 14B miner'larda tur başına ~0,07 FLOP, oturum başına ~0,08 FLOP pay (hesap). `--max-per-session`'ı geçmez; geçecekse turları azaltır. `--per-session` bu modda kullanılmaz.
+- Miner'ın asgarisi: miner'lar kanal başına asgari ödemeyi ağ ücretine göre yükseltiyor (20 Aralık'ta 100 katta bir miner en az 1,5 FLOP istedi). Araç asgariyi miner'ın reddinden ya da FLOPScan'de ödeme aldığı en küçük tutardan öğrenir. Asgari pencerenin ödemesinden yüksekse araç asgariyi öder (turlar yine `--turns` kadar). Asgari `--max-per-session`'ın üstündeyse miner atlanır; araç gereken sınırı yazar. Ücret 100 kattayken `--max-per-session 2` öneriyoruz.
+- Ne kazandırır? Her tur ~1,5–1,8 milyon G_n işler (14B, tablo dolu bağlamla; 20 Aralık'ta bir 14B miner'da ilk tur 1,43 milyon G_n, 34 sn). Yanıtlar kısa tutulur (varsayılan 256 token, sorular da kısa yanıt ister): hesaplamanın neredeyse tamamı miner'ın okuduğu tablodan gelir, uzun yanıt ise turu yavaşlatır ve yoğun bir miner'ın kendi süre sınırına takılabilir. Voucher işlenen hesaplamaya göre yazılır (G_n × 0,00000002, en çok ödeme kadar). 20 Aralık ölçümü (ücret 100 kat): 5 turluk oturumlar 8B miner'da 1,0 FLOP'a 4.313.612 G_n (~0,086 voucher), 4B miner'da 0,25 FLOP'a 2.936.313 G_n (~0,059 voucher) işledi; aynı gün tek sorulu 14B oturumları ~1,15 FLOP'a ~1,38 milyon G_n (~0,028 voucher). Miner'lar asgariyi ücretle yükselttiği için voucher şimdilik ödemenin %9–24'ü kadar (hesapça ~%40'a kadar çıkabilir).
+- Ne kadar sürer? Kanal hesaplama hakkını zamanla açar; araç her turu ancak kanal o ana kadarki işi ödeyebilecek duruma gelince gönderir, böylece her turdan sonra kanal kapatılıp ödenebilir. Kanal hızı orta (ör. 5438) olan bir 14B miner'da turlar ~8 dakika arayla gider; 5 turluk oturum ~45 dakika sürer (en uzun ~1,5 saat; 20 Aralık'ta bir 8B miner'da ~30 dakika). Pencere açık kalsın, bilgisayar uyumasın.
+- Araç başlarken her miner için planı yazar: tur sayısı, pencere (dakika), ödeme, hedef G_n. Turlar bitince ya da pencere dolunca kanalı işbirliğiyle kapatır; sonunda "Tamam ✓ çok turlu oturum kapandı" ve işlenen hesaplamayı yazar.
+- Durdurmak: Ctrl+C'ye bir kez basarsan süren tur bitince kanal kapatılır ve o ana kadarki iş ödenir (birkaç dakika). İki kez basarsan hemen çıkar; kanal sonra `recover --send` ile iade edilir.
+- Risk: Bir tur miner tarafında yarıda kalırsa (yoğun miner turu kendi süre sınırında, ~4 dakikada kesebiliyor) SDK kanalı ortak kapanışla kapatmaz. O ana kadarki iş için ödemeyi miner talep edebilir ama 20 Aralık'ta talep eden olmadı: 12 tur, 17,65 milyon G_n işlendi, 13. tur kesildi ve iş ödenmedi (voucher da yazılmaz). Bu yüzden araç işi `--turns` turda bir ödetir; bir tur miner'ı 2,5 dakikadan uzun meşgul ederse de o turdan sonra kanalı kapatıp o ana kadarki işi ödetir. Turu kesen ya da çok yavaş miner 6 saat seçilmez. Miner kanal açıldıktan sonra hiç hizmet vermezse (asgariyi istemesi dahil) ya da bir tur kesilirse ödeme kanalda kilitli kalır; pencere bitince (en çok ~1,5 saat) `recover --send` ya da bir sonraki `spend` iade eder. İade işleminin ücreti kanaldaki tutardan fazlaysa (100 katta ~0,7–1,4 FLOP) araç iadeyi göndermez; para kanalda bekler, ücret düşünce alınır.
+- Faucet: sonraki hibe için son hibeden beri miner'lara en az 0,425 FLOP geçmeli. Oturum ödemesi ~0,5 FLOP'un altındaysa (az tur ya da yavaş miner) bir oturum yetmeyebilir; iki oturum yeter.
+- İlk ölçümler yukarıda (20 Aralık). Sorun çıkarsa `--turns`'ü kaldırman yeterli; araç tek sorulu oturumla devam eder.
 
 ## 8. Durum ve kurtarma
 
@@ -255,6 +277,8 @@ Araç her kanalı açmadan önce bilgisayarındaki bir kayıt defterine yazar (`
 ## 9. Güncelleme
 
 Yeni sürüm çıkınca araç komutun sonunda "Yeni sürüm var" diye yazar. FLOP ağı güncellenip aracın eski sürümü çalışamazsa da "FLOP ağı güncellendi … Aracı güncelle" der. İkisinde de:
+
+21 Aralık: ağ yeni sürüme (runtime 1014058) geçti; 0.1.24 öncesi sürümler artık işlem yapamıyor ("FLOP ağı güncellendi … Aracı güncelle" yazar). 0.1.24 FLOP'un yeni SDK'sıyla (0.18.0) çalışır.
 
 16 Aralık: ağ yeni sürüme (runtime 1014057) geçti; 0.1.18 ve öncesi çalışmıyor. Bu sürümle voucher işlenen hesaplamaya göre yazılmaya başladı (FLOP 17 Aralık'ta duyurdu); 0.1.21 her oturumda uzun bir ölçüm tablosu göndererek çok daha fazla hesaplama alır.
 
@@ -292,6 +316,8 @@ node kfa.mjs --version
 - **"FLOPScan şu an yanıt vermiyor"**: explorer geçici olarak kapalı; araç veri olmadan ödeme yapmaz. Biraz sonra tekrar dene.
 - **"Ağ blokları geç kesinleştiriyor"**: zincir yavaş; araç kendisi bekler.
 - **"İade için bekleniyor"**: miner yanıt vermedi; araç süre dolunca parayı geri alır. Pencereyi kapatma.
+- **"… tur için ~… dk bekleniyor: kanal hesaplama hakkını zamanla açıyor"** (`--turns`): normal; kanal bir sonraki turun işini ancak süresi geldikçe ödeyebilir. Pencereyi kapatma.
+- **"Kanal kapanışı doğrulanamadı"** (`--turns`): bir tur yarıda kaldı ya da miner kapanışı imzalamadı. Kilitli tutar pencere bitince iade edilir: `recover --send` ya da sonraki `spend`.
 - **"Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı"**: araç kanalı izler; miner öderse oturum sayılır, ödemezse para iade edilir. Kanal kapanıp ödeme FLOPScan'de henüz görünmüyorsa araç bunu yazar; ödeme sonradan görünürse bir sonraki `status`, `claim` ya da `spend` oturumu tamam sayar.
 - **"Faucet vermedi"**: önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşmemiş ya da 24 saatlik sınırlardan birine ulaşılmış olabilir. Bir oturum tamamla, sonra yeniden dene.
 - **"Bu cüzdan faucet'in 24 saatlik hibe sınırına ulaştı"**: bu cüzdan son 24 saatte 100 FLOP'luk sınıra ulaştı (FLOP sınırı 17 Aralık'ta 1000'den 100'e indirdi). Araç bir sonraki talep saatini senin saatinle yazar; o saatten sonra `claim`'i yeniden çalıştır.
@@ -313,12 +339,16 @@ node kfa.mjs --version
 - **Miner listesinde "aşırı yüklü (son kanallarından … hâlâ açık)"**: miner'ın son kanallarının yarısından fazlası hâlâ açık, yani işini yetiştiremiyor; yeni oturum büyük ihtimalle bekleyip olmaz. Araç onu o sırada seçmez.
 - **Miner listesinde "kapasitesi aşırı dolu"**: bu miner son bir saatte birçok kanalı kapasitesiz açmış; böyle kanallar ne yanıt alır ne ödenir, süre dolunca iade olur. Araç onu o sırada seçmez.
 - **"Ayrıntı (…)"**: oturum olmayınca SDK'nın altta yatan hata mesajı. Sorun bildirirken bu satırı da ekle.
+- **"İşlenen hesaplama: … (FLOPScan kaydından)"**: FLOP'un SDK'sı bazen miner'ın ödemesini yeni ağda kendisi doğrulayamıyor ("cooperative settlement outcome unknown"); araç ödemeyi ve işlenen hesaplamayı FLOPScan'deki kanal kaydından okur. Oturum tamam sayılır.
 - **"Faucet'in kasası şu an boş"**: FLOP'un faucet'i dağıtacak bakiyesini bitirdi (HTTP 503); senin cüzdanınla ilgisi yok, günlük sınır da değil. FLOP operatörü doldurunca yeniden hibe veriyor. Talebin saklanır; komutun sonuna `--retry-minutes 720` eklersen araç faucet'in istediği gibi 10 dakikada bir aynı talebi gönderir, çift hibe olmaz. Mac açık ve şarjda kalsın.
 - **"Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı"**: aynı internet bağlantısından 24 saatte en çok 3 hibe alınır (aynı bağlantıdaki tüm cüzdanlar sayılır). Araç ilk hakkın ne zaman açılacağını yazar; `--retry-minutes` ile çalışıyorsan o saate kadar bekleyip aynı talebi gönderir.
 - **"Faucet bu internet bağlantısını kısa süreliğine sınırladı (HTTP 429)"**: kısa sürede çok istek gitti. 15–30 dakika bekle, sonra `claim`'i bir kez çalıştır. Arka arkaya denemek süreyi uzatır. Sabırlı modda (`--retry-minutes`) araç kısa sınırlamalarda kendisi bekleyip devam eder.
 - **"Faucet'e ulaşılamadı"**: internet bağlantın bir an koptu ya da faucet cevap vermedi; talep gitmedi, hiçbir şey ödenmedi. Sabırlı modda araç kendisi bekleyip devam eder; normal `claim`'de birkaç dakika sonra yeniden çalıştır.
-- **"Ağa bağlanılamadı; … sn sonra tekrar denenecek"**: FLOP'un herkese açık bağlantı noktası bağlantıları zaman zaman düşürüyor; araç ~5 dakika boyunca kendisi tekrar dener, bir şey yapman gerekmez.
-- **"FLOP ağına bağlanılamadı"**: araç ~5 dakika denedi, bağlantı noktası hâlâ yanıt vermiyor. Birkaç dakika sonra komutu yeniden çalıştır.
+- **"Ağa bağlanılamadı; … sn sonra tekrar denenecek"**: FLOP'un herkese açık bağlantı noktası bağlantıları zaman zaman düşürüyor (20 Aralık'tan beri sık); araç her denemede resmî ucu ve yedekleri dener, ~5 dakika boyunca kendisi tekrar dener, bir şey yapman gerekmez.
+- **"… yanıt vermedi; yedek uç deneniyor" / "Yedek RPC ucuna bağlanıldı"**: resmî bağlantı noktası (wss://testnet.flop.network) yanıt vermedi; araç topluluğun açık uçlarından birine (PublicNode ya da RubyNodes) bağlandı ve zincirin FLOP testnet'i olduğunu doğruladı. İşlemler senin bilgisayarında imzalanır, uç yalnızca iletir; anahtarın ve parolan bilgisayarından çıkmaz. Yalnız resmî ucu kullanmak istersen komutun sonuna `--rpc wss://testnet.flop.network` ekle.
+- **"FLOP ağına bağlanılamadı"**: araç resmî ucu ve yedekleri ~5 dakika denedi, hiçbiri yanıt vermedi. Birkaç dakika sonra komutu yeniden çalıştır.
+- **"Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride …"**: bağlanılan uç son blokları geç kesinleştiriyor (21 Aralık'ta resmî uçta sık oldu); FLOP'un SDK'sı böyle bir durumda işlemi imzalamıyor. Hiçbir şey gönderilmez, ücret ödenmez; araç 30 sn sonra yeniden dener. Üst üste 5 kez olursa durur: birkaç dakika sonra yeniden çalıştır ya da aracın önerdiği `--rpc …` değerini komutun sonuna ekle.
+- **"Kanal açılışı doğrulanamadı; miner'ın suçu değil, ağ yavaş"** (`--turns`): açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında görülmedi; miner'a soru gönderilmedi. Kanal açıldıysa ödeme pencere bitince iade edilir (`recover --send` ya da sonraki `spend`; iade ücreti tutardan fazlaysa ücret düşünce). Miner 6 saat dışarıda tutulmaz.
 - **"FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor"**: bağlantı çalışırken koptu; araç 15 dakikaya kadar kendisi bekler ve devam eder. Bir kanalın iadesini beklerken bu süre bir saattir; ağ gelince iadeyi kendisi gönderir. Süre dolarsa "bağlantı uzun süredir yok" yazıp durur: ağ düzelince komutu yeniden çalıştır, yarım kalan kanal varsa önce `recover --wait`.
 - **"(FLOP ağıyla bağlantı koptu; araç kendisi yeniden bağlanıyor)"**: bağlantı bir an koptu; araç kendisi yeniden bağlanır. Eski sürümlerde bu, ekranda akan İngilizce "API-WS / RPC-CORE" satırlarıydı (görmek istersen komutun başına `KFA_DEBUG=1` ekle). Not uzun süre tekrar edip hiçbir şey ilerlemiyorsa Ctrl+C ile durdur; birkaç dakika sonra `node kfa.mjs recover --keystore ~/Downloads/flop-wallet-XXXX.json --wait` yarım kalan kanalı bulur ve gerekiyorsa parayı geri alır. Para kaybolmaz; her kanal önceden kayıt defterine yazılır.
 - **"… kanalı onaylamadı; 6 saat boyunca seçilmeyecek"**: miner kanalı açmadı; kilitli para süre dolunca iade edilir (araç ya da SDK yapar). Araç bu miner'ı sonraki çalıştırmalarda da 6 saat seçmez.

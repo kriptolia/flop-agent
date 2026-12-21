@@ -19,10 +19,16 @@ import {
   TESTNET_GENESIS, PROMPTS, DATA_QUESTION, dataPrompt, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
   summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
+  WARM_UP, FOLLOW_UPS, LONG_BRIEF, planLongSession, attentionPerMillion, turnGnEstimate, turnMessages, historyText, identityFromWire,
 } from "./lib.mjs";
 
-export const VERSION = "0.1.22";
+export const VERSION = "0.1.24";
 const RPC_DEFAULT = "wss://testnet.flop.network";
+// Community WebSocket endpoints, tried in this order only when the official one does not connect and no --rpc was
+// given (the official one dropped about a third of its connections from 20 December). The SDK refuses any chain but
+// the FLOP Testnet, and transactions are signed on this computer, so an endpoint only relays them. flop-fast-index is
+// left out: it takes transactions only for sessions with its own miners.
+const RPC_BACKUPS = ["wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.rubynodes.io"];
 const FLOPSCAN = "https://testnet.flopscan.io";
 const GATEWAY = "https://gateway.testnet.flop.network";
 const GITHUB_ISSUES = [1884, 1338];
@@ -88,6 +94,24 @@ const SLOW_ACK_MS = 8 * 60e3;
 const BUSY_MIN_SAMPLE = 40;
 const BUSY_MIN_PAID_PCT = 40;
 // The context each model's serving profile pins (gateway catalog, 17 Dec), for when the catalog cannot be read.
+// Multi-turn sessions (--turns): one bare-opened channel, a short first turn, then the table and follow-up questions.
+const MAX_TURNS = 40;
+const LONG_TURN_TIMEOUT_SECONDS = 300; // one turn's deadline; the SDK starts no turn in a window's last turn timeout
+const LONG_SAFETY_BLOCKS = 40n;
+const LONG_MAX_MINUTES = 180; // the longest session we size (wall time)
+const LONG_HISTORY_TOKENS = 3500; // room kept in the context for the latest questions and answers
+const LONG_CONTEXT_MARGIN = 1500; // chat template and token-count slack
+const LONG_WARM_UP_TOKENS = 64;
+const LONG_MAX_TOKENS = 256; // --max-tokens default with --turns
+// A turn that kept the miner busy longer than this ends the session after it, paid. A failed turn ends a session
+// unpaid (the SDK does not co-sign a close after it, and on 20 December the miner did not claim 12 verified turns
+// either), and busy miners stop turns at their own inference deadline (~4 min): 209 s passed, the next one did not.
+const LONG_SLOW_TURN_SECONDS = 150;
+const LONG_FIRST_TURN = 0; // the warm-up turn's number; the table goes in turn 1
+const DEFAULT_BLOCK_SECONDS = 1.75; // FLOP Testnet's real block time in December 2026 (the runtime says 1 s)
+const LONG_WAIT_STEP_MS = 15000;
+const LONG_NOTE_MS = 120e3;
+
 const KNOWN_CONTEXTS = {
   "qwen/qwen3-1.7b": 40960, "qwen/qwen3-4b": 40960, "qwen/qwen3-8b": 40960, "qwen/qwen3-14b": 40960,
   "qwen/qwen3-coder-30b-a3b-instruct-fp8": 40960, "qwen/qwen3-32b-fp8": 16384,
@@ -131,6 +155,7 @@ const log = (line = "") => console.log(line);
 const hostOf = (url) => String(url).replace(/^https:\/\//, "");
 const stateDir = () => process.env.KFA_HOME ?? join(homedir(), ".kriptolia-flop-agent");
 const isoNow = () => new Date(deps.now()).toISOString();
+const ceilDiv = (a, b) => (a + b - 1n) / b;
 
 /** A chain read that waits out a dropped connection (the provider reconnects by itself), for up to RPC_RETRY_MS. */
 async function rpcRetry(fn, t, maxMs = RPC_RETRY_MS) {
@@ -247,33 +272,59 @@ async function loadWallet(keystorePath, t) {
   return pair;
 }
 
+const rpcHost = (url) => String(url).replace(/^wss?:\/\//, "").replace(/\/+$/, "");
+
+/** The endpoints a connection tries, in order: the --rpc the user gave alone, else the official one, then the backups. */
+function rpcEndpoints(opts) {
+  return opts.rpcNamed === true ? [opts.rpc] : [opts.rpc, ...RPC_BACKUPS.filter((url) => url !== opts.rpc)];
+}
+
 /**
- * The first connection, tried again with growing pauses (10 s, 20 s, 40 s, then a minute) for up to CONNECT_RETRY_MS
- * while the RPC drops handshakes. A wrong chain or a runtime this SDK does not know is not retried.
+ * The first connection. Each round tries the endpoints in order (the official one first); when none connects, the
+ * round is tried again with growing pauses (10 s, 20 s, 40 s, then a minute) for up to CONNECT_RETRY_MS while the RPC
+ * drops handshakes. A runtime this SDK does not know is not retried, nor the first endpoint serving another chain; a
+ * backup serving another chain is left out for this run. Connected, opts.rpc names the endpoint in use.
  */
-async function connectWithRetry(open, t) {
+async function connectWithRetry(opts, open, t) {
+  const endpoints = rpcEndpoints(opts);
+  const wrongChain = new Set();
+  opts.rpcTried = endpoints;
   const stopAt = deps.now() + CONNECT_RETRY_MS;
   let pause = 10000;
-  for (;;) {
-    try {
-      return await open();
-    } catch (error) {
-      const message = String(error?.message ?? error);
-      const retryable = /RPC unreachable/i.test(message) || TRANSIENT_RPC.test(message);
-      if (retryable === false || ["GENESIS_MISMATCH", "RUNTIME_INCOMPATIBLE"].includes(error?.code) || deps.now() + pause > stopAt) throw error;
-      log(t("connectRetry", { sec: Math.round(pause / 1000), min: Math.max(1, Math.ceil((stopAt - deps.now()) / 60e3)) }));
-      await deps.sleep(pause);
-      pause = Math.min(60000, pause * 2);
+  for (let round = 0; ; round++) {
+    let failure = null;
+    const usable = endpoints.filter((url) => wrongChain.has(url) === false);
+    for (const [i, url] of usable.entries()) {
+      try {
+        const connection = await open(url);
+        if (url !== endpoints[0]) log(t("rpcBackup", { rpc: url }));
+        opts.rpc = url;
+        return connection;
+      } catch (error) {
+        const message = String(error?.message ?? error);
+        if (error?.code === "RUNTIME_INCOMPATIBLE") throw error;
+        if (error?.code === "GENESIS_MISMATCH") {
+          if (url === endpoints[0]) throw error;
+          wrongChain.add(url);
+          log(t("rpcWrongChain", { rpc: rpcHost(url) }));
+        } else if (/RPC unreachable/i.test(message) || TRANSIENT_RPC.test(message)) failure = error;
+        else throw error;
+        if (round === 0 && i + 1 < usable.length) log(t("rpcTryBackup", { from: rpcHost(url), to: usable[i + 1] }));
+      }
     }
+    if (deps.now() + pause > stopAt) throw failure;
+    log(t("connectRetry", { sec: Math.round(pause / 1000), min: Math.max(1, Math.ceil((stopAt - deps.now()) / 60e3)) }));
+    await deps.sleep(pause);
+    pause = Math.min(60000, pause * 2);
   }
 }
 
-async function connectReadOnly(rpc, t) {
-  return connectWithRetry(() => deps.sdk.connectFlopApi(rpc, undefined, { expectedGenesisHash: TESTNET_GENESIS }), t);
+async function connectReadOnly(opts, t) {
+  return connectWithRetry(opts, (rpc) => deps.sdk.connectFlopApi(rpc, undefined, { expectedGenesisHash: TESTNET_GENESIS }), t);
 }
 
-async function connectSigner(rpc, pair, t) {
-  return connectWithRetry(() => deps.sdk.FlopClient.createWithKeypair(rpc, pair, { expectedGenesisHash: TESTNET_GENESIS }), t);
+async function connectSigner(opts, pair, t) {
+  return connectWithRetry(opts, (rpc) => deps.sdk.FlopClient.createWithKeypair(rpc, pair, { expectedGenesisHash: TESTNET_GENESIS }), t);
 }
 
 /**
@@ -559,9 +610,10 @@ function loadCooldowns() {
 }
 
 /**
- * The server behind an endpoint: the IP of an sslip.io / nip.io name or a bare IP, else the host's last two labels.
- * One operator's miners on one server fail together: a miner there that left a channel unacknowledged, acknowledged
- * late or was not ready puts its neighbours out for the same time.
+ * The server behind an endpoint, when its name says it: the IP of an sslip.io / nip.io name, or a bare IP. One
+ * operator's miners on one server fail together: a miner there that left a channel unacknowledged, acknowledged late
+ * or was not ready puts its neighbours out for the same time. A domain name says nothing of the server (a hosting
+ * platform serves many operators under one domain), so it groups nothing.
  */
 export function serverOf(endpoint) {
   let host;
@@ -573,8 +625,7 @@ export function serverOf(endpoint) {
   const named = /(\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3})\.(?:sslip|nip)\.io$/.exec(host);
   if (named) return `server:${named[1]}`;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return `server:${host.replaceAll(".", "-")}`;
-  const labels = host.split(".");
-  return labels.length >= 2 ? `server:${labels.slice(-2).join(".")}` : null;
+  return null;
 }
 
 function rememberCooldown(address, endpoint) {
@@ -624,7 +675,9 @@ export async function probeEndpoint(endpoint, miner) {
     if (proof.ready !== true) return { ok: false, reason: "not_ready" };
     const model = proof.model_identity?.requested_slug;
     if (typeof model !== "string" || model === "") return { ok: false, reason: "no_model" };
-    return { ok: true, model, worker: proof.image?.version ?? null };
+    // A multi-turn session binds its bare open to this session key and buys exactly this identity (the SDK checks both again).
+    const enclaveKey = /^(?:0x)?[0-9a-fA-F]{64}$/.test(String(proof.enclave_key ?? "")) ? `0x${bare(proof.enclave_key)}` : null;
+    return { ok: true, model, worker: proof.image?.version ?? null, enclaveKey, identity: proof.model_identity };
   } catch (error) {
     return { ok: false, reason: error?.name === "TimeoutError" ? "timeout" : "bad_proof" };
   }
@@ -639,6 +692,11 @@ function chainConstants(api) {
     windowBlocks: minBig(sessionBlocks, big(cc.maxUnconsentedSessionBlocks, sessionBlocks)),
     tariff: big(cc.unconsentedReservationTariff, 0n),
     basePerTurn: big(cc.basePerTurn, 0n),
+    blockMs,
+    // Multi-turn sessions keep to the network's own bare-open window (3600 blocks, as FLOP's launch lanes and standing
+    // offers use), under the runtime's limit.
+    maxBareBlocks: minBig(3600n, big(cc.maxUnconsentedSessionBlocks, 3600n)),
+    turnBlocks: (BigInt(LONG_TURN_TIMEOUT_SECONDS) * 1000n + blockMs - 1n) / blockMs,
   };
 }
 
@@ -691,6 +749,10 @@ export async function evaluateMiners(api, candidates, p) {
   const minimums = loadMinimums();
   for (const c of servable) {
     if (flopscanGate(c.flopscan, gateOptions) !== null) continue;
+    if (p.turns >= 2) {
+      sizeLongSession(c, p, consts, minimums[c.address] ?? c.flopscan?.minPaidEscrow ?? 0n);
+      continue;
+    }
     const price = p.catalog.get(`${c.address}|${c.model}`) ?? DEFAULT_PRICE;
     const worstTurn = consts.basePerTurn + (promptTokens + BigInt(p.maxTokens)) * price.gnPerToken * price.flopPerGn;
     const minEscrow = minimums[c.address] ?? c.flopscan?.minPaidEscrow ?? 0n;
@@ -707,7 +769,54 @@ export async function evaluateMiners(api, candidates, p) {
     network.paid += c.flopscan.paid2h;
     network.bad += c.flopscan.refunded2h + (c.flopscan.stuck20m ?? 0);
   }
-  return { ...rankCandidates(checked, gateOptions), flopscanDown: breaker.down, network };
+  const ranked = rankCandidates(checked, gateOptions);
+  // Multi-turn: the miners that fit the most of the asked turns (in the longest session) first, then the best record.
+  if (p.turns >= 2) {
+    const roomy = (c) => (c.capacity && c.capacity.free >= 2n * minBig(c.capacity.rate, c.capacity.cap ?? c.capacity.rate) ? 1 : 0);
+    ranked.ok.sort((x, y) => roomy(y) - roomy(x) || (y.long?.turns ?? 0) - (x.long?.turns ?? 0) || y.score - x.score);
+  }
+  return { ...ranked, flopscanDown: breaker.down, network };
+}
+
+/**
+ * A multi-turn session's plan for miner `c` (c.long, c.escrow), or the reason it cannot have one (c.escrowReason).
+ * `minEscrow` is the least the miner takes for a channel: what it named when it refused one, else the smallest escrow
+ * FLOPScan saw it paid for. Miners raise it with the network fee (1.5 FLOP at 100x on 20 December).
+ */
+function sizeLongSession(c, p, consts, minEscrow) {
+  c.escrow = null;
+  if (c.proof.enclaveKey === null || c.proof.enclaveKey === undefined || identityFromWire(c.proof.identity, hexToU8a) === null) {
+    c.escrowReason = "no_identity";
+    return;
+  }
+  if (c.capacity === null || !(c.capacity.rate > 0n)) {
+    c.escrowReason = "no_rate";
+    return;
+  }
+  const price = p.catalog.get(`${c.address}|${c.model}`) ?? DEFAULT_PRICE;
+  const context = p.catalog?.contexts?.get(c.model) ?? KNOWN_CONTEXTS[String(c.model).toLowerCase()] ?? 16384;
+  const table = longTableTokens(context, p.maxTokens, p.inputTokensSet ? p.inputTokens : null);
+  const attention = attentionPerMillion(c.model, price.gnPerToken);
+  // A typical turn: the table, its question and most of the history room, then a full reply.
+  const promptTokens = table + 600 + Math.round(LONG_HISTORY_TOKENS * 0.75);
+  const turnGn = turnGnEstimate({ gnPerToken: price.gnPerToken, attention, promptTokens, completionTokens: p.maxTokens });
+  const maxEscrow = minBig(p.maxPerSession, p.remaining, p.available);
+  const plan = table === 0 ? { reason: "no_rate", need: 0n } : planLongSession({
+    rate: c.capacity.rate, cap: c.capacity.cap ?? null, turnGn, turns: p.turns, tariff: consts.tariff,
+    maxBlocks: consts.maxBareBlocks, maxWallBlocks: BigInt(Math.floor((LONG_MAX_MINUTES * 60) / p.blockSeconds)),
+    turnBlocks: consts.turnBlocks, safetyBlocks: LONG_SAFETY_BLOCKS, maxEscrow, minEscrow, maxTurns: p.turns,
+  });
+  if (plan.reason !== undefined) {
+    if (plan.reason !== "escrow") c.escrowReason = plan.reason;
+    else if (plan.need > p.maxPerSession) c.escrowReason = `escrow_above_cap:${formatFlop(plan.need, 4)}`;
+    else if (plan.need > p.remaining) c.escrowReason = `over_budget:${formatFlop(plan.need, 4)}`;
+    else c.escrowReason = `low_balance:${formatFlop(plan.need, 4)}`;
+    return;
+  }
+  // The channel's turn limit: the warm-up, the planned turns and two more if the estimate ran high.
+  const maxTurns = plan.turns + 3;
+  c.escrow = plan.escrow;
+  c.long = { ...plan, maxTurns, cap: maxEscrow, table, context, attention, gnPerToken: price.gnPerToken, flopPerGn: price.flopPerGn, turnGn };
 }
 
 /** The cheapest miner left out only by the per-session cap, to suggest a cap that reaches it. */
@@ -778,6 +887,18 @@ export async function inspectChannel(api, channelId, { deadlines = true } = {}) 
   return { block, state, end, ackDeadline, challengeEnd };
 }
 
+/** The network fee of a refund call (timeout or expireForceOpen) now; null when the chain cannot price it. */
+async function refundFeeNow(api, address, action) {
+  try {
+    const zero = new Uint8Array(32);
+    const call = action === "expireForceOpen" ? api.tx.computeChannel.expireForceOpen(zero) : api.tx.computeChannel.timeout(zero);
+    const fee = BigInt((await call.paymentInfo(address)).partialFee.toString());
+    return fee > 0n ? fee : null;
+  } catch {
+    return null;
+  }
+}
+
 async function submitRecovery(client, channelId, action) {
   const cc = deps.sdk.computeChannel;
   const chain = new cc.ComputeChannelChainClient(new cc.FlopChainSubmitter(client.api, client.signer, true));
@@ -813,10 +934,21 @@ async function channelOutcome(entry, waitMs = 0) {
   const stopAt = deps.now() + waitMs;
   for (;;) {
     const s = await channelRecord(entry);
-    if (s !== null) return { paid: s.paymentStatus === "PAID", minerPaid: s.minerPaid ?? null, status: s.paymentStatus };
+    if (s !== null) {
+      const gn = /^\d+$/.test(String(s.aggregateGn ?? "")) ? BigInt(s.aggregateGn) : null;
+      return { paid: s.paymentStatus === "PAID", minerPaid: s.minerPaid ?? null, status: s.paymentStatus, gn };
+    }
     if (deps.now() >= stopAt) return null;
     await deps.sleep(Math.min(20000, stopAt - deps.now()));
   }
+}
+
+/** The compute a settled channel processed (FLOPScan's record when the SDK could not confirm it): kept and shown. */
+function noteCompute(entry, gn, t) {
+  if (gn === null || gn === undefined) return;
+  entry.aggregateGn = gn.toString();
+  const vouchers = minBig(gn * VOUCHER_PRICE_PER_GN, BigInt(entry.escrow ?? 0));
+  log(t("computeLanded", { gn: gn.toString(), voucher: formatFlop(vouchers, 6) }));
 }
 
 /** Closed channels (up to a week old) whose payment was unclear are looked up again; a settled one counts as done. */
@@ -830,6 +962,7 @@ async function recheckUnclear(journal, t) {
       entry.status = "settled";
       if (outcome.minerPaid) entry.minerPaid = String(outcome.minerPaid);
       log(t("paymentLandedLater", { channel: `${entry.channelId.slice(0, 10)}…`, paid: outcome.minerPaid ? formatFlop(outcome.minerPaid, 4) : "?" }));
+      noteCompute(entry, outcome.gn, t);
     }
     journal.upsert(entry);
   }
@@ -852,12 +985,23 @@ export async function recoverOnce(client, journal, entry, send, t, outcomeWaitMs
         entry.status = "settled";
         if (outcome.minerPaid) entry.minerPaid = String(outcome.minerPaid);
         log(t("paymentLanded", { paid: outcome.minerPaid ? formatFlop(outcome.minerPaid, 4) : "?" }));
+        noteCompute(entry, outcome.gn, t);
       } else if (outcome === null) entry.outcomeUnknown = true;
     }
     entry.closedAt = isoNow();
     delete entry.intent;
     journal.upsert(entry);
   } else if (send && RECOVERY_CALLS.includes(plan.action)) {
+    // A refund whose network fee is more than it returns is not sent: the escrow waits in the channel (it does not
+    // expire) until fees fall. On 20 December a timeout cost ~0.7–1.4 FLOP at 100x, more than a small channel holds.
+    if (plan.action !== "finalize") {
+      const fee = await refundFeeNow(client.api, client.signer?.address, plan.action);
+      const amount = BigInt(entry.escrow ?? 0);
+      if (fee !== null && fee >= amount) {
+        log(t("refundUneconomic", { fee: formatFlop(fee, 4), amount: formatFlop(amount, 4) }));
+        return { plan: { action: "uneconomic" }, info };
+      }
+    }
     const r = await submitRecovery(client, entry.channelId, plan.action);
     if (plan.action === "finalize") {
       entry.status = "settled";
@@ -907,6 +1051,7 @@ export async function waitAndRefund(client, journal, entry, t, maxWaitMs = 45 * 
         return entry.status;
       }
       if (PENDING.includes(entry.status) === false) return entry.status;
+      if (step.plan.action === "uneconomic") return entry.status;
       if (step.plan.action !== "wait") {
         log(t("refundLater"));
         return entry.status;
@@ -1286,6 +1431,7 @@ function settings(opts, t) {
     }
   };
   const perSession = amount("per-session", "0.05");
+  const turns = turnsOption(opts, t);
   return {
     budget: amount("budget", "0.2"),
     perSession,
@@ -1293,13 +1439,37 @@ function settings(opts, t) {
     // already said so; before 0.1.19 the default 0.5 cap then left every miner out).
     maxPerSession: maxBig(perSession, amount("max-per-session", "0.5")),
     sessions: whole("sessions", 10),
-    maxTokens: whole("max-tokens", 1024),
+    // A multi-turn session wants long prompts and short replies: a reply token takes far longer to make than a prompt
+    // token to read, and a busy miner stops a turn at its own inference deadline (20 December: a 1024-token reply
+    // after a 35k-token table hit it), which ends the session.
+    maxTokens: whole("max-tokens", turns >= 2 ? LONG_MAX_TOKENS : 1024),
     inputTokens: inputTokensOption(opts, t),
+    // Without --input-tokens a multi-turn session sends the longest table its model's context leaves room for.
+    inputTokensSet: opts["input-tokens"] !== undefined,
+    turns,
     pauseSeconds: whole("pause", 10),
     model: typeof opts.model === "string" ? opts.model : undefined,
     allowUnproven: opts["allow-unproven"] === true,
     maxFeeMultiplierRaw: feeCeiling(opts, t),
   };
+}
+
+/** --turns: 1 (one question per session, the default) or 2 to MAX_TURNS for multi-turn sessions. */
+function turnsOption(opts, t) {
+  const value = opts.turns;
+  if (value === undefined) return 1;
+  const text = String(value).trim();
+  const n = /^\d{1,3}$/.test(text) ? Number(text) : NaN;
+  if (n === 1) return 1;
+  if (Number.isSafeInteger(n) === false || n < 2 || n > MAX_TURNS) throw new Error(t("badTurns", { max: MAX_TURNS, value: text }));
+  return n;
+}
+
+/** A multi-turn session's table: the context, less a full reply, the latest questions and answers, and slack. */
+export function longTableTokens(context, maxTokens, cap = null) {
+  const fit = Math.min(32000, context - maxTokens - LONG_CONTEXT_MARGIN - LONG_HISTORY_TOKENS - 600);
+  const n = cap === null ? fit : Math.min(fit, cap);
+  return n >= MIN_INPUT_TOKENS ? n : 0;
 }
 
 /** --input-tokens: the table's length in tokens (0 leaves it out). */
@@ -1360,7 +1530,7 @@ function actionText(t, plan) {
 async function cmdMiners(opts, t) {
   const s = settings(opts, t);
   log(t("connecting", { rpc: opts.rpc }));
-  const api = await connectReadOnly(opts.rpc, t);
+  const api = await connectReadOnly(opts, t);
   try {
     const candidates = await loadCandidates(opts, t);
     log(t("loadingMiners", { count: candidates.length }));
@@ -1424,7 +1594,7 @@ async function withWallet(opts, t, fn, command = null) {
   const unlock = command === null ? () => {} : lockWallet(pair.address, command, t);
   try {
     log(t("connecting", { rpc: opts.rpc }));
-    const client = await connectSigner(opts.rpc, pair, t);
+    const client = await connectSigner(opts, pair, t);
     try {
       const journal = openJournal(pair.address);
       log(t("wallet", { address: pair.address }));
@@ -1551,12 +1721,427 @@ async function runSession(client, journal, entry, chosen, prompt, maxTokens, t, 
   }
 }
 
+// ---------- multi-turn sessions (--turns) ----------
+
+let blockSecondsSeen = null;
+
+/** Seconds per block over the last 600 finalized blocks (the runtime's own figure is 1 s); DEFAULT_BLOCK_SECONDS if unread. */
+async function blockSeconds(api) {
+  if (blockSecondsSeen !== null) return blockSecondsSeen;
+  try {
+    const head = await api.rpc.chain.getFinalizedHead();
+    const n = BigInt((await api.rpc.chain.getHeader(head)).number.toString());
+    const back = await api.rpc.chain.getBlockHash(n - 600n);
+    const [now, then] = await Promise.all([(await api.at(head)).query.timestamp.now(), (await api.at(back)).query.timestamp.now()]);
+    const seconds = (Number(now.toString()) - Number(then.toString())) / 600000;
+    if (seconds >= 0.5 && seconds <= 10) blockSecondsSeen = seconds;
+  } catch {
+    // An older node or pruned history: the default stands.
+  }
+  return blockSecondsSeen ?? DEFAULT_BLOCK_SECONDS;
+}
+
+/** True when the model's backend takes structured (flop.chat-turn.v2) turns only, as the SDK's single-turn path checks. */
+async function structuredOnly(api, modelHash) {
+  try {
+    const at = await api.at(await api.rpc.chain.getFinalizedHead());
+    const archHashes = at.query.modelRegistry?.modelArchHashes;
+    const profiles = at.query.meteringVerifier?.hybridProfiles;
+    if (!archHashes || !profiles) return false;
+    const arch = await archHashes(modelHash);
+    return arch?.isSome === true && (await profiles(arch.unwrap()))?.isSome === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The SDK runtime's chain reads, each retried through a dropped connection for up to 3 minutes: a read that fails
+ * while a turn's receipt is checked would end the session and leave the channel to its timeout.
+ */
+function steadyRuntime(rt) {
+  const names = ["channel", "finalizedBlock", "capacity", "assertMinerAdmitted", "assertModelIdentity", "modelPricePerGn", "offerFeeProfile", "nextFeeMultiplier", "txOutcome"];
+  for (const name of names) {
+    const fn = rt[name];
+    if (typeof fn !== "function") continue;
+    rt[name] = async (...args) => {
+      const stopAt = deps.now() + 3 * 60e3;
+      for (;;) {
+        try {
+          return await fn.apply(rt, args);
+        } catch (error) {
+          if (TRANSIENT_RPC.test(String(error?.message ?? error)) === false || deps.now() >= stopAt) throw error;
+          await deps.sleep(5000);
+        }
+      }
+    };
+  }
+  return rt;
+}
+
+/** Wait for finalized block `target`; false as soon as the user asked to stop. */
+async function waitForBlock(rt, target, note, stop = { requested: false }) {
+  let lastNote = -Infinity;
+  for (;;) {
+    if (stop.requested) return false;
+    const block = await rt.finalizedBlock();
+    if (block >= target) return true;
+    if (deps.now() - lastNote >= LONG_NOTE_MS) {
+      note(block);
+      lastNote = deps.now();
+    }
+    await deps.sleep(LONG_WAIT_STEP_MS);
+  }
+}
+
+const allowRateOf = (ch) => (ch.snapshotCap === null || ch.currentCap === null ? 0n : minBig(ch.snapshotCap, ch.currentCap));
+const isFeeCeiling = (error) => error?.code === "FEE_MULTIPLIER_EXCEEDED";
+const isFrozen = (error) => error?.code === "SPENDING_FROZEN" || error?.code === "JOURNAL_LOCKED";
+
+// The SDK's submitter refuses to sign, or to send what it signed, when the RPC node's view of the chain is unusable: its
+// finalized head stale in wall time (over 16 s on 21 December, while the official node lagged) or too far behind the
+// best block, or a quote window closed. All of these are thrown before anything is broadcast.
+const UNSIGNED_SPEND = /refusing to sign|to sign a spend|No payment was (requested|sent)|no longer has a usable mortal era|nonce changed during signing/i;
+const UNSIGNED_RETRY_SECONDS = 30;
+const UNSIGNED_LIMIT = 5;
+
+/**
+ * A transaction that was sent but whose outcome the SDK could not confirm in time (finality lagged): it may well have
+ * landed. Searched in the error and its causes.
+ */
+function unconfirmedSend(error) {
+  for (let e = error, depth = 0; e !== undefined && e !== null && depth < 5; e = e.cause, depth++) {
+    if (e?.code === "TRANSACTION_UNCONFIRMED" || /Transaction outcome unconfirmed/i.test(String(e?.message ?? e))) return true;
+  }
+  return false;
+}
+
+/** The SDK's own words when it refused to sign or send a spend (in the error or its causes), else null: nothing was paid. */
+function refusedBeforeSending(error) {
+  for (let e = error, depth = 0; e !== undefined && e !== null && depth < 5; e = e.cause, depth++) {
+    for (const one of [e, ...(Array.isArray(e?.errors) ? e.errors : [])]) {
+      const message = String(one?.message ?? one);
+      if (UNSIGNED_SPEND.test(message)) return message;
+    }
+  }
+  return null;
+}
+
+/**
+ * One multi-turn session on `chosen` (sized in chosen.long). The channel is bought with a bare open, bound to the key
+ * the miner's own proof names, so there is no acknowledgement to wait for; a short first turn buys it and shows the
+ * miner answers. Then the readings table and follow-up questions about it: each turn goes out only once the channel
+ * could settle all the work so far plus that turn (it settles at most min(rate, cap) × elapsed blocks), so after every
+ * turn it can be closed and paid. Then a cooperative close. The SDK's LongSession journals every spend before it is
+ * broadcast (its journal lives under KFA_HOME); our journal keeps the channel for `recover`.
+ * Returns { status: "settled" | "open" | "noSpend" | "frozen" | "fee", turns, gn, error?, note?, end? }.
+ */
+async function runLongSession(client, journal, entry, chosen, ctx) {
+  const { t, lang, s, stop } = ctx;
+  const cc = deps.sdk.computeChannel;
+  const plan = chosen.long;
+  const identity = identityFromWire(chosen.proof.identity, hexToU8a);
+  const model = identity.requestedSlug;
+  const result = { status: "open", turns: 0, gn: 0n, end: null };
+  const consts = chainConstants(client.api);
+  let session;
+  try {
+    const submitter = new cc.FlopChainSubmitter(client.api, client.signer, true);
+    const spendJournal = new cc.FileSpendJournal(join(stateDir(), "sessions"), TESTNET_GENESIS, submitter.payer, { payersRoot: join(stateDir(), "payers") });
+    // The SDK's lifetime budget is kept per session: what its journal already debited, plus this session's cap.
+    await spendJournal.acquire();
+    let prior;
+    try {
+      await spendJournal.clearTerminal();
+      prior = BigInt(spendJournal.budgetDebit());
+    } finally {
+      await spendJournal.release();
+    }
+    // Our journal learns the channel the moment the SDK journals it, before the open is broadcast.
+    const mirror = (record) => {
+      if (entry.channelId === null && record.state === "opening") entry.channelId = record.channel;
+      if (record.channel !== entry.channelId) return;
+      if (record.state === "opening") entry.status = "prepared";
+      if (record.state === "open") {
+        entry.seenOnChain = true;
+        entry.endBlock = String(record.endBlock);
+      }
+      if (record.state === "orphaned" && record.note) entry.note = String(record.note).slice(0, 300);
+      journal.upsert(entry);
+    };
+    const mirrored = new Proxy(spendJournal, {
+      get(target, prop) {
+        if (prop === "putChannel") {
+          return async (record) => {
+            await target.putChannel(record);
+            mirror(record);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const windowSeconds = Number(ceilDiv(plan.window * consts.blockMs, 1000n));
+    const rt = steadyRuntime(await cc.createLongSessionRuntime({
+      api: client.api, endpoint: chosen.endpoint, miner: chosen.address, turnTimeoutSeconds: LONG_TURN_TIMEOUT_SECONDS,
+    }));
+    ctx.rt = rt;
+    session = await cc.LongSession.open({
+      api: client.api, submitter, journal: mirrored, miner: chosen.address, endpoint: chosen.endpoint, modelIdentity: identity,
+      windowSeconds, maxLockSeconds: windowSeconds + Number(ceilDiv(consts.blockMs, 1000n)) + 1, maxTurns: plan.maxTurns,
+      turnTimeoutSeconds: LONG_TURN_TIMEOUT_SECONDS, maxChannelPlanck: plan.cap, topUpPlanck: "required", budgetPlanck: prior + plan.cap,
+      worstCaseTurnGn: (envelope) => ctx.worst(envelope), enclaveKey: hexToU8a(chosen.proof.enclaveKey), runtime: rt,
+      // A bare open escrows the window's floor; a miner minimum above it is escrowed instead (the SDK takes the larger).
+      ...(plan.minBinding ? { minChannelPlanck: plan.escrow } : {}),
+      ...(ctx.sdkCeiling === undefined ? {} : { maxFeeMultiplierRaw: ctx.sdkCeiling }),
+    });
+  } catch (error) {
+    return { ...result, status: isFrozen(error) ? "frozen" : isFeeCeiling(error) ? "fee" : "noSpend", error };
+  }
+  const rt = ctx.rt;
+  const spb = await blockSeconds(client.api);
+  const version = (await structuredOnly(client.api, identity.modelHash)) ? "flop.chat-turn.v2" : "flop.chat-turn.v1";
+  const envelope = (messages, maxTokens) => ({ version, model, messages, max_tokens: maxTokens });
+  const envelopeBytes = (env) => cc.encodeChatTurnEnvelope(env).length;
+  // A turn's G_n as the miner meters it, scaled by what the receipts showed; its prompt is the envelope's bytes times
+  // the tokens per byte the receipts showed (1 until one did; digits are a token each, other text takes fewer).
+  let factor = 1;
+  let perByte = 1;
+  const estimate = (promptTokens, completionTokens) => {
+    const gn = turnGnEstimate({ gnPerToken: plan.gnPerToken, attention: plan.attention, promptTokens, completionTokens });
+    return (gn * BigInt(Math.round(factor * 1000))) / 1000n;
+  };
+  ctx.worst = (env) => estimate(Math.min(plan.context, Math.ceil(envelopeBytes(env) * perByte * 1.05)), env.max_tokens);
+  const channelView = () => rt.channel(hexToU8a(entry.channelId));
+  let agg = 0n;
+  let failure = null;
+  const send = async (k, env) => {
+    const started = deps.now();
+    const r = await session.turn(env, { requestId: `${entry.id}-${k}` });
+    const gn = BigInt(r.receipt.gN);
+    agg += gn;
+    result.turns++;
+    result.gn = agg;
+    entry.turns = result.turns;
+    entry.aggregateGn = agg.toString();
+    journal.upsert(entry);
+    const text = new TextDecoder().decode(cc.decodeTextTurnOutput(r.receipt.output));
+    return { gn, text, receipt: r.receipt, sec: Math.max(1, Math.round((deps.now() - started) / 1000)) };
+  };
+  const voucherOf = (gn) => minBig(gn * VOUCHER_PRICE_PER_GN, BigInt(entry.escrow));
+  try {
+    log(t("longOpening"));
+    const warm = await send(LONG_FIRST_TURN, envelope([{ role: "user", content: promptFor(model, WARM_UP[lang] ?? WARM_UP.tr) }], LONG_WARM_UP_TOKENS));
+    const opened = (await channelView()).channel;
+    if (opened) {
+      entry.escrow = opened.escrow.toString();
+      result.end = opened.openedAt + opened.maxDuration;
+    }
+    journal.upsert(entry);
+    log(t("longOpened", { channel: entry.channelId, reply: cleanReply(warm.text).slice(0, 80) || "-" }));
+    const tokensOf = (text) => Math.ceil(Buffer.byteLength(String(text)) * perByte) + 8;
+    const follow = FOLLOW_UPS[lang] ?? FOLLOW_UPS.tr;
+    const seed = (deps.now() + 7919) >>> 0;
+    let tableTokens = plan.table;
+    let table = null;
+    const pairs = [];
+    let asked = 0;
+    let refused = false;
+    let endReason = "longEndTurns";
+    let endVars = {};
+    // The session ends after its planned turns and is closed, paid: a cut turn loses all of a session's work, so it is
+    // banked every --turns turns (the channel's own turn limit leaves room for a refused turn sent again).
+    for (let k = 1; k <= plan.turns; k++) {
+      if (stop.requested) {
+        endReason = "longEndStop";
+        break;
+      }
+      const brief = LONG_BRIEF[lang] ?? LONG_BRIEF.tr;
+      const question = table === null ? promptFor(model, `${dataPrompt(lang, tableTokens, seed)}\n\n${brief}`) : promptFor(model, `${follow[asked % follow.length]} ${brief}`);
+      const messages = table === null ? [{ role: "user", content: question }]
+        : turnMessages({ table, pairs, question, budgetTokens: plan.context - s.maxTokens - LONG_CONTEXT_MARGIN, tokensOf }).messages;
+      const env = envelope(messages, s.maxTokens);
+      const need = ctx.worst(env);
+      const view = await channelView();
+      const ch = view.channel;
+      if (!ch || ch.state !== "Open") {
+        endReason = "longEndClosed";
+        break;
+      }
+      const allowRate = allowRateOf(ch);
+      result.end = ch.openedAt + ch.maxDuration;
+      // The channel settles at most min(rate, cap) × window G_n, and its escrow must cover the force-settle tariff
+      // (a turn base fee plus the model's price per G_n) of everything served, or the SDK would top it up.
+      const tariffSoFar = BigInt(result.turns + 1) * consts.basePerTurn + ((agg + need) * plan.flopPerGn * 105n) / 100n;
+      if (allowRate <= 0n || agg + need > (allowRate * ch.maxDuration * 98n) / 100n || tariffSoFar > ch.escrow) {
+        endReason = "longEndAllowance";
+        break;
+      }
+      // Sent only once the channel could settle the work so far and this turn: then a close is possible right after it.
+      const readyAt = ch.authoredOpenedAt + ceilDiv(agg + need, allowRate);
+      if (readyAt > result.end - consts.turnBlocks - LONG_SAFETY_BLOCKS) {
+        endReason = "longEndWindow";
+        break;
+      }
+      const note = (block) => log(t("longWait", { k, min: Math.max(1, Math.ceil((Number(readyAt - block) * spb) / 60)), block, until: readyAt }));
+      if (view.block < readyAt && await waitForBlock(rt, readyAt, note, stop) === false) {
+        endReason = "longEndStop";
+        break;
+      }
+      log(t("longSend", { k, tokens: Math.round(envelopeBytes(env) * perByte) }));
+      let turn;
+      try {
+        turn = await send(k, env);
+      } catch (error) {
+        // Refused before it was served (no frame, no receipt): the channel serves on. Once more, shorter.
+        const rejected = typeof cc.MinerTurnRejectedError === "function" && error instanceof cc.MinerTurnRejectedError;
+        if (rejected && refused === false) {
+          refused = true;
+          log(t("longShrink"));
+          if (table === null) tableTokens = Math.floor(tableTokens * 0.7);
+          else pairs.splice(0);
+          k--;
+          continue;
+        }
+        throw error;
+      }
+      refused = false;
+      // What the receipt says about our estimates: tokens per byte, and G_n against the meter's formula.
+      const promptTokens = typeof turn.receipt.promptTokens === "bigint" ? Number(turn.receipt.promptTokens) : 0;
+      const completionTokens = typeof turn.receipt.completionTokens === "bigint" ? Number(turn.receipt.completionTokens) : 0;
+      if (promptTokens > 0) {
+        perByte = Math.min(1.5, Math.max(0.2, promptTokens / envelopeBytes(env)));
+        const metered = turnGnEstimate({ gnPerToken: plan.gnPerToken, attention: plan.attention, promptTokens, completionTokens });
+        if (metered > 0n) factor = Math.min(3, Math.max(0.9, Number((turn.gn * 1000n) / metered) / 1000));
+      }
+      const answer = historyText(turn.text);
+      if (table === null) table = { question, answer };
+      else {
+        pairs.push({ question, answer });
+        asked++;
+      }
+      log(t("longTurn", { k, gn: turn.gn.toString(), total: agg.toString(), voucher: formatFlop(voucherOf(agg), 6), sec: turn.sec }));
+      log(t("longAnswer", { reply: cleanReply(turn.text).slice(0, 140) || "-" }));
+      // How long the miner held the turn (its signed receive and done times), else the wall time: past the limit, the
+      // work so far is banked with a close rather than risked on another turn.
+      const r = turn.receipt;
+      const minerMs = typeof r.minerDoneMs === "bigint" && typeof r.minerRecvMs === "bigint" ? Number(r.minerDoneMs - r.minerRecvMs) : null;
+      const busySec = minerMs !== null && minerMs > 0 && minerMs <= (turn.sec + 10) * 1000 ? Math.round(minerMs / 1000) : turn.sec;
+      if (busySec > LONG_SLOW_TURN_SECONDS) {
+        endReason = "longEndSlow";
+        endVars = { sec: busySec };
+        break;
+      }
+    }
+    log(t(endReason, endVars));
+    result.slow = endReason === "longEndSlow";
+  } catch (error) {
+    failure = error;
+  }
+  // The channel pays the work only up to min(rate, cap) × elapsed blocks: close once that covers all of it.
+  if (failure === null && agg > 0n && entry.channelId) {
+    try {
+      const view = await channelView();
+      const ch = view.channel;
+      const allowRate = ch && ch.state === "Open" ? allowRateOf(ch) : 0n;
+      if (allowRate > 0n) {
+        const target = ch.authoredOpenedAt + ceilDiv(agg, allowRate) + 2n;
+        if (view.block < target && target <= ch.openedAt + ch.maxDuration) {
+          log(t("longSettleWait", { min: Math.max(1, Math.ceil((Number(target - view.block) * spb) / 60)) }));
+          await waitForBlock(rt, target, () => {});
+        }
+      }
+    } catch {
+      // close() checks the allowance again
+    }
+  }
+  let report = null;
+  if (entry.channelId && failure === null) log(t("longClosing"));
+  try {
+    report = await session.close();
+  } catch (error) {
+    failure ??= error;
+  }
+  if (entry.channelId === null) {
+    const status = isFrozen(failure) ? "frozen" : isFeeCeiling(failure) ? "fee" : "noSpend";
+    return { ...result, status, unsigned: status === "noSpend" && refusedBeforeSending(failure) !== null, error: failure };
+  }
+  const record = report?.channels?.find((c) => c.channel === entry.channelId) ?? null;
+  entry.finishedAt = isoNow();
+  if (record?.state === "closed" && result.turns === 0) {
+    // The open never landed (the chain has no such channel): nothing is locked, but its transaction may have been
+    // included and failed (e.g. the miner's capacity filled first), which costs its fee, unless the SDK refused to
+    // sign or send it at all.
+    const onChain = await rt.channel(hexToU8a(entry.channelId)).then((v) => v.channel).catch(() => undefined);
+    if (onChain === null) {
+      const unsigned = refusedBeforeSending(failure) !== null;
+      entry.status = "closed";
+      if (unsigned) entry.note = "not sent: the SDK refused to sign";
+      journal.upsert(entry);
+      return { ...result, status: "noSpend", submitted: unsigned === false, unsigned, error: failure };
+    }
+  }
+  if (record?.state === "closed" && result.turns > 0) {
+    entry.status = "settled";
+    entry.cooperative = true;
+    entry.minerPaid = entry.escrow;
+    delete entry.note;
+    journal.upsert(entry);
+    return { ...result, status: "settled", error: failure };
+  }
+  entry.status = "failed";
+  // The open was sent but its outcome was not confirmed in time (finality lagged): the miner was asked nothing, so it is
+  // not at fault, and the channel may well be open.
+  const unconfirmed = result.turns === 0 && unconfirmedSend(failure);
+  if (result.end === null) {
+    // The window, when the chain already shows the channel: what the refund waits for.
+    const opened = await rt.channel(hexToU8a(entry.channelId)).then((v) => v.channel).catch(() => null);
+    if (opened && typeof opened.openedAt === "bigint" && typeof opened.maxDuration === "bigint") {
+      result.end = opened.openedAt + opened.maxDuration;
+      entry.endBlock = result.end.toString();
+    }
+  }
+  if (failure) {
+    entry.error = String(failure?.message ?? failure).slice(0, 400);
+    // The warm-up is turn 0: with no verified turn the miner never served the channel.
+    const detail = entry.error.replace(/\s+/g, " ").trim().slice(0, 300) || "-";
+    log(unconfirmed ? t("longOpenUnconfirmed", { error: detail }) : result.turns === 0 ? t("longOpenFail", { error: detail }) : t("longTurnFail", { k: result.turns, error: detail }));
+  }
+  journal.upsert(entry);
+  return { ...result, status: "open", unconfirmed, error: failure, note: record?.note ?? null };
+}
+
 async function cmdSpend(opts, t, lang) {
   const s = settings(opts, t);
   const prompts = typeof opts.prompt === "string" ? [opts.prompt] : PROMPTS[lang] ?? PROMPTS.tr;
   // Without --prompt every session sends a long readings table (most of the compute; --input-tokens 0 leaves it out).
   const useTable = typeof opts.prompt !== "string" && s.inputTokens > 0;
-  process.once("SIGINT", () => { log(); log(t("interrupted")); process.exit(130); });
+  const long = s.turns >= 2;
+  if (long && useTable === false) throw new Error(t("longNeedsTable"));
+  // Ctrl+C quits at once, except while a multi-turn session runs: then the first one asks it to stop after the running
+  // turn and close the channel (so the work is paid), and a second one quits.
+  const stop = { requested: false, active: false };
+  const onSigint = () => {
+    if (stop.active && stop.requested === false) {
+      stop.requested = true;
+      log();
+      log(t("longStopping"));
+      process.once("SIGINT", onSigint);
+      return;
+    }
+    log();
+    log(t("interrupted"));
+    process.exit(130);
+  };
+  process.once("SIGINT", onSigint);
+  try {
+    await spendWith(opts, t, lang, s, prompts, useTable, long, stop);
+  } finally {
+    process.removeListener("SIGINT", onSigint);
+  }
+}
+
+async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
   await withWallet(opts, t, async (client, pair, journal) => {
     for (const entry of pendingEntries(journal)) {
       try {
@@ -1621,8 +2206,12 @@ async function cmdSpend(opts, t, lang) {
         return;
       }
     }
+    const spb = long ? await blockSeconds(client.api) : DEFAULT_BLOCK_SECONDS;
     if (opts.yes !== true) {
-      const ok = await deps.confirm(t("plan", {
+      const ok = await deps.confirm(long ? t("planLong", {
+        turns: s.turns, hours: (Number(chainConstants(client.api).maxBareBlocks) * spb / 3600).toFixed(1), max: formatFlop(s.maxPerSession, 4),
+        budget: formatFlop(s.budget, 4), sessions: s.sessions,
+      }) : t("plan", {
         budget: formatFlop(s.budget, 4), per: formatFlop(s.perSession, 4), max: formatFlop(maxBig(s.perSession, s.maxPerSession), 4), sessions: s.sessions,
       }));
       if (ok === false) {
@@ -1654,11 +2243,26 @@ async function cmdSpend(opts, t, lang) {
     let failed = 0;
     let failStreak = 0;
     let costlyStreak = 0; // failures in a row that opened a channel, so paid network fees
+    let unsignedStreak = 0; // opens in a row the SDK refused to sign: nothing paid, but the RPC node is unusable
+    // The SDK refused to sign the open because the RPC node's view of the chain was unusable: nothing was sent or paid
+    // and the miner is not at fault, so the same session is tried again (same miner, if it still ranks first) after a
+    // short wait. Several in a row stop the run. True when the run goes on.
+    const unsignedPause = async (reason) => {
+      unsignedStreak++;
+      if (unsignedStreak >= UNSIGNED_LIMIT) {
+        log(t("unsignedStop", { n: unsignedStreak, rpc: [...RPC_BACKUPS, RPC_DEFAULT].find((url) => url !== opts.rpc) }));
+        return false;
+      }
+      log(t("unsignedSpend", { error: String(reason).replace(/\s+/g, " ").trim().slice(0, 300) || "-", sec: UNSIGNED_RETRY_SECONDS }));
+      await deps.sleep(UNSIGNED_RETRY_SECONDS * 1000);
+      return true;
+    };
     let busyChecked = false;
     let computeGn = 0n; // processed compute of this run's settled sessions: what vouchers follow
     let computeVouchers = 0n;
     let idleRounds = 0;
     let firstRound = true;
+    let awake = false;
     for (let n = 1; n <= s.sessions;) {
       const remaining = s.budget - spent;
       if (remaining < s.perSession) {
@@ -1690,7 +2294,7 @@ async function cmdSpend(opts, t, lang) {
       const pool = candidates.filter((c) => cooldown.has(c.address) === false);
       log(t("loadingMiners", { count: pool.length }));
       const ranking = await evaluateMiners(client.api, pool, {
-        ...s, remaining, available, promptChars: prompt.length + 12, catalog,
+        ...s, remaining, available, promptChars: prompt.length + 12, catalog, blockSeconds: spb,
         ...(useTable ? { promptTokens: s.inputTokens + 600 } : {}),
       });
       if (ranking.flopscanDown) log(t("flopscanDown"));
@@ -1711,6 +2315,20 @@ async function cmdSpend(opts, t, lang) {
         }
       }
       const chosen = ranking.ok[0];
+      // A multi-turn session costs more than --per-session: when miners are left out only for money, waiting does not help.
+      if (chosen === undefined && long) {
+        const least = (code) => ranking.skipped.filter((c) => String(c.reason).startsWith(`${code}:`))
+          .map((c) => parseFlop(String(c.reason).split(":")[1])).reduce((a, b) => (a === null || b < a ? b : a), null);
+        const lowNeed = least("low_balance");
+        if (lowNeed !== null) {
+          log(t("lowBalance", { free: formatFlop(balance, 4), need: formatFlop(lowNeed + reserve, 4) }));
+          break;
+        }
+        if (least("over_budget") !== null) {
+          log(t("budgetDone", { spent: formatFlop(spent, 4), budget: formatFlop(s.budget, 4) }));
+          break;
+        }
+      }
       if (chosen === undefined) {
         idleRounds++;
         if (idleRounds > 2) {
@@ -1728,6 +2346,130 @@ async function cmdSpend(opts, t, lang) {
       idleRounds = 0;
       const lagNow = await finalityLag(client.api).catch(() => null);
       if (lagNow === null || lagNow > MAX_FINALITY_LAG) continue; // re-checked, and waited for, at the top of the loop
+      if (long) {
+        const plan = chosen.long;
+        // A session runs for up to two hours: a Mac that sleeps in between misses its window and the miner goes unpaid.
+        if (awake === false) awake = deps.keepAwake() === true ? (log(t("keepAwakeLong")), true) : null;
+        log(t("longStart", {
+          n, host: hostOf(chosen.endpoint), model: chosen.model, turns: plan.turns, blocks: plan.window.toString(),
+          min: Math.round((Number(plan.window) * spb) / 60), escrow: formatFlop(chosen.escrow, 4), gn: plan.targetGn.toString(),
+          voucher: formatFlop(minBig(plan.targetGn * VOUCHER_PRICE_PER_GN, chosen.escrow), 4),
+        }));
+        const entry = {
+          id: `${deps.now()}-${n}`, kind: "long", channelId: null, miner: chosen.address, endpoint: chosen.endpoint, model: chosen.model,
+          escrow: chosen.escrow.toString(), turnsPlanned: plan.turns, status: "starting", createdAt: isoNow(),
+        };
+        runEntries.push(entry);
+        stop.active = true;
+        let r;
+        try {
+          r = await runLongSession(client, journal, entry, chosen, { t, lang, s, stop, sdkCeiling, n });
+        } finally {
+          stop.active = false;
+        }
+        const detail = String(r.error?.message ?? r.error ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+        if (r.status === "fee") {
+          log(t("feeCap", { now: multiplierText(r.error.multiplierRaw), max: multiplierText(r.error.maxMultiplierRaw) }));
+          if (sdkCeiling === undefined) {
+            log(lastFees ? t("feeCapHint", { session: formatFlop(lastFees.session, 4), max: MAX_FEE_CEILING }) : t("feeCapHintPlain", { max: MAX_FEE_CEILING }));
+          }
+          runEntries.splice(runEntries.indexOf(entry), 1);
+          break;
+        }
+        if (r.status === "frozen") {
+          log(t("longFrozen"));
+          if (detail !== "") log(t("errorDetail", { stage: "journal", detail }));
+          runEntries.splice(runEntries.indexOf(entry), 1);
+          break;
+        }
+        if (r.status === "noSpend") {
+          runEntries.splice(runEntries.indexOf(entry), 1);
+          if (r.unsigned) {
+            if (await unsignedPause(refusedBeforeSending(r.error) ?? detail)) continue;
+            break;
+          }
+          unsignedStreak = 0;
+          // Nothing was escrowed: the same session number goes to the next miner.
+          log(t(r.submitted ? "longOpenFailedTx" : "longNoOpen", { error: detail || "-" }));
+          cooldown.add(chosen.address);
+          failStreak++;
+          if (failStreak >= 4) {
+            log(t("tooManyFails", { n: failStreak }));
+            break;
+          }
+          continue;
+        }
+        unsignedStreak = 0;
+        const escrow = BigInt(entry.escrow);
+        if (r.status === "settled") {
+          spent += escrow;
+          settled++;
+          failStreak = 0;
+          costlyStreak = 0;
+          computeGn += r.gn;
+          computeVouchers += minBig(r.gn * VOUCHER_PRICE_PER_GN, escrow);
+          log(t("longOk", {
+            n, turns: Math.max(0, r.turns - 1), gn: r.gn.toString(), voucher: formatFlop(minBig(r.gn * VOUCHER_PRICE_PER_GN, escrow), 6),
+            paid: formatFlop(escrow, 4), channel: entry.channelId,
+          }));
+          if (r.slow) {
+            // Out for 6 hours: in later runs (the file) and for the rest of this one.
+            rememberCooldown(chosen.address, chosen.endpoint);
+            cooldown.add(chosen.address);
+            log(t("minerCooledDownSlowTurn", { host: hostOf(chosen.endpoint) }));
+          }
+        } else {
+          failed++;
+          failStreak++;
+          costlyStreak++;
+          cooldown.add(chosen.address);
+          const head = await client.api.rpc.chain.getHeader(await client.api.rpc.chain.getFinalizedHead()).then((h) => BigInt(h.number.toString())).catch(() => null);
+          const end = r.end ?? (/^\d+$/.test(String(entry.endBlock ?? "")) ? BigInt(entry.endBlock) : null);
+          // Unknown end (the chain did not show the channel yet): it opened just now, so about the planned window is left.
+          const left = end !== null && head !== null && end > head ? Number(end - head) : end === null ? Number(plan.window) : 0;
+          const min = Math.max(1, Math.ceil((left * spb) / 60));
+          // A miner that refused for a minimum above this channel's escrow (402 escrow_below_miner_minimum) is not
+          // broken: the minimum is kept for it and its server's neighbours (one operator, one setting), and later
+          // sessions pay it or skip them. Any other refusal puts the miner and its neighbours out for 6 hours.
+          const named = parseMinimumEscrow(detail);
+          const belowMinimum = named !== null && named > escrow;
+          if (r.unconfirmed) {
+            log(t("longUnconfirmed", { n, min }));
+          } else if (r.turns === 0) {
+            log(belowMinimum ? t("longBelowMinimum", { n, min: formatFlop(named, 4), paid: formatFlop(escrow, 4), left: min }) : t("longUnserved", { n, min }));
+          } else {
+            log(t("longOrphaned", {
+              n, note: String(r.note ?? detail ?? "-").slice(0, 160) || "-", turns: Math.max(0, r.turns - 1), gn: r.gn.toString(), min,
+            }));
+          }
+          if (named !== null) {
+            const server = serverOf(chosen.endpoint);
+            const near = server === null ? [] : candidates.filter((x) => x.address !== chosen.address && serverOf(x.endpoint) === server);
+            for (const x of [chosen, ...near]) rememberMinimum(x.address, named);
+            log(t("minLearned", { min: formatFlop(named, 4) }));
+            if (near.length > 0) log(t("minLearnedServer", { n: near.length }));
+          }
+          if (r.unconfirmed) {
+            // Not the miner's doing: it sits out only the rest of this run.
+          } else if (r.turns === 0 && belowMinimum === false) {
+            rememberCooldown(chosen.address, chosen.endpoint);
+            log(t("minerCooledDownUnserved", { host: hostOf(chosen.endpoint) }));
+            coolServer(chosen);
+          } else if (r.turns > 0) {
+            rememberCooldown(chosen.address, chosen.endpoint);
+            log(t("minerCooledDownCut", { host: hostOf(chosen.endpoint) }));
+          }
+          log(t("channelSaved", { channel: entry.channelId }));
+          if (costlyStreak >= 2 || failStreak >= 4) {
+            log(t("tooManyFails", { n: failStreak }));
+            break;
+          }
+        }
+        if (stop.requested) break;
+        n++;
+        if (n <= s.sessions) await deps.sleep(s.pauseSeconds * 1000);
+        continue;
+      }
       const tableTokens = useTable ? inputTokensFor(chosen, s, catalog) : 0;
       const sessionPrompt = tableTokens > 0 ? dataPrompt(lang, tableTokens, (deps.now() + n) >>> 0) : prompt;
       const shown = tableTokens > 0 ? t("promptData", { question: DATA_QUESTION[lang] ?? DATA_QUESTION.tr, tokens: tableTokens }) : prompt;
@@ -1748,6 +2490,7 @@ async function cmdSpend(opts, t, lang) {
         settled++;
         failStreak = 0;
         costlyStreak = 0;
+        unsignedStreak = 0;
         if ("minerPaid" in result.settlement) {
           entry.status = "settled";
           entry.minerPaid = result.settlement.minerPaid.toString();
@@ -1789,6 +2532,20 @@ async function cmdSpend(opts, t, lang) {
           runEntries.splice(runEntries.indexOf(entry), 1);
           continue;
         }
+        const unsignedReason = refusedBeforeSending(error);
+        if (unsignedReason !== null) {
+          // Nothing was signed or sent: the intent journaled before the open is void.
+          runEntries.splice(runEntries.indexOf(entry), 1);
+          if (entry.channelId) {
+            entry.status = "closed";
+            entry.note = "not sent: the SDK refused to sign";
+            delete entry.intent;
+            journal.upsert(entry);
+          }
+          if (await unsignedPause(unsignedReason)) continue;
+          break;
+        }
+        unsignedStreak = 0;
         failed++;
         failStreak++;
         cooldown.add(chosen.address);
@@ -1811,8 +2568,10 @@ async function cmdSpend(opts, t, lang) {
           || diag?.recovery?.code === "FORCE_OPEN_EXPIRED" || (entry.lastState === "PendingAck" && waitedLong);
         // A miner that acknowledged only after many minutes, or then said it was not ready, failed the session
         // without being asked anything: later runs skip it for a while too.
-        const notReady = /model identity mismatch or not ready|enclave key or miner mismatch/i.test(`${message} ${detail}`);
-        const slowAck = typeof entry.openSeenAt === "string" && Date.parse(entry.openSeenAt) - Date.parse(entry.createdAt) >= SLOW_ACK_MS;
+        // A settlement whose outcome is unknown usually lands (FLOPScan confirms it below): never held against the miner.
+        const payPending = diag?.recovery?.code === "RECONCILIATION_UNKNOWN" || message.includes("cooperative settlement outcome unknown");
+        const notReady = !payPending && /model identity mismatch or not ready|enclave key or miner mismatch/i.test(`${message} ${detail}`);
+        const slowAck = !payPending && typeof entry.openSeenAt === "string" && Date.parse(entry.openSeenAt) - Date.parse(entry.createdAt) >= SLOW_ACK_MS;
         if (neverAcked) {
           rememberCooldown(chosen.address, chosen.endpoint);
           log(t("minerCooledDown", { host: hostOf(chosen.endpoint) }));
@@ -1854,6 +2613,11 @@ async function cmdSpend(opts, t, lang) {
             failStreak = 0;
             costlyStreak = 0;
             spent += chosen.escrow;
+            if (/^\d+$/.test(String(entry.aggregateGn ?? ""))) {
+              const gn = BigInt(entry.aggregateGn);
+              computeGn += gn;
+              computeVouchers += minBig(gn * VOUCHER_PRICE_PER_GN, chosen.escrow);
+            }
           }
         }
         // Two failures in a row that each paid a channel open stop the run (four, when nothing was submitted).
@@ -1929,7 +2693,9 @@ async function mainWith(command, opts, rest, t, lang) {
     log(t("badExtra", { words: rest.join(" ") }));
     return 2;
   }
-  opts.rpc = typeof opts.rpc === "string" ? opts.rpc : RPC_DEFAULT;
+  // An --rpc the user gave is used alone; without one the official endpoint is tried first, then the backups.
+  opts.rpcNamed = typeof opts.rpc === "string";
+  opts.rpc = opts.rpcNamed ? opts.rpc : RPC_DEFAULT;
   // Asked in the background while the command runs; said at the end, also after an error.
   const checkUpdate = ["miners", "status", "claim", "spend", "recover"].includes(command) && opts.help !== true && opts.version !== true
     && opts["no-github"] !== true && process.env.KFA_NO_UPDATE_CHECK === undefined;
@@ -1966,7 +2732,10 @@ async function runCommand(command, opts, t, lang) {
     let text = message;
     // FLOP upgraded the network and this SDK does not know the new runtime: only a newer tool helps.
     if (error?.code === "RUNTIME_INCOMPATIBLE" || /Unsupported runtime spec version/i.test(message)) text = t("runtimeIncompatible", { version: VERSION });
-    else if (/RPC unreachable/i.test(message)) text = t("rpcUnreachable", { rpc: opts.rpc });
+    else if (/RPC unreachable/i.test(message)) {
+      const tried = opts.rpcTried ?? [opts.rpc];
+      text = t("rpcUnreachable", { rpc: tried.length === 1 ? tried[0] : tried.map(rpcHost).join(", ") });
+    }
     else if (TRANSIENT_RPC.test(message)) text = t("rpcLost", { rpc: opts.rpc });
     console.error(`${t("errorPrefix")}${text}`);
     return 1;

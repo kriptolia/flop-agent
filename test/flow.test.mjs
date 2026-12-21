@@ -26,7 +26,7 @@ const FLAKY = { address: "5C7nvF6TaV6gppn4h3qWrhSUH6HitQotZvNVU7dX3e4FoPHk", end
 const PRICEY = { address: "5CcjwftVMgWxdJV8Bfv5jPpVcuXyLFUgvAxibPnpDDxVjUbx", endpoint: "https://pc2-flop.a8journey.com" };
 const OPEN_FEE = parseFlop("0.0084");
 
-function world({ github = null, sessions = [], faucet = [], flopscanDown = false } = {}) {
+function world({ github = null, sessions = [], faucet = [], flopscanDown = false, long = {} } = {}) {
   const clock = { ms: Date.parse("2026-11-30T15:00:00Z") };
   const chain = { block: 461000n, lag: 0n, lagUntil: null, settleAt: null, channels: new Map(), events: new Map(), balance: parseFlop("2") };
   const net = { flopscanDown, extra: new Map() };
@@ -96,7 +96,11 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       const p = make();
       return json({
         genesis_hash: TESTNET_GENESIS.slice(2), account_id: bare(p.account), enclave_key: "00".repeat(32), ready: true,
-        model_identity: { requested_slug: "qwen/qwen3-8b" }, image: { version: "0.1.544", revision: "e574b0f" }, signature: "00".repeat(64),
+        model_identity: {
+          requested_slug: "qwen/qwen3-8b", registry_model: "Qwen/Qwen3-8B", registry_version: "1", model_hash: "11".repeat(32), precision: 2,
+          decode_policy_hash: "22".repeat(32), measured_root: "33".repeat(32), backend_model_name: "qwen3-8b",
+        },
+        image: { version: "0.1.544", revision: "e574b0f" }, signature: "00".repeat(64),
       });
     }
     throw new Error(`unexpected fetch ${u}`);
@@ -208,7 +212,7 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     },
     reconLanded: async (o) => {
       const channelId = await open(o);
-      chain.settleAt = { ms: clock.ms + 90e3, id: channelId, miner: o.miner, escrow: o.maxFlop };
+      chain.settleAt = { ms: clock.ms + 90e3, id: channelId, miner: o.miner, escrow: o.maxFlop, gn: 623229n };
       throw Object.assign(new Error(`cooperative settlement outcome unknown; inspect finalized history before recovery (channel ${channelId})`), {
         channelId: hexToU8a(channelId),
         diagnostics: { version: 1, failure: { stage: "settlement", code: "RECONCILIATION_UNKNOWN" }, recovery: { stage: "cooperative_settlement", code: "RECONCILIATION_UNKNOWN", outcome: "unknown" } },
@@ -246,6 +250,147 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       });
     },
   };
+  // Multi-turn sessions: the SDK's LongSession, its spend journal and runtime, as far as kfa uses them.
+  const longState = { cfg: null, turns: [], closed: null, debited: 0n, ...long };
+  class MinerTurnRejectedError extends Error {
+    constructor(status, reason) {
+      super(`miner rejected the turn before serving it (HTTP ${status}): ${reason}`);
+      this.status = status;
+    }
+  }
+  class FileSpendJournal {
+    constructor(dir, genesis, owner, options) {
+      assert.equal(genesis, TESTNET_GENESIS);
+      assert.equal(owner, agent.address);
+      assert.ok(options.payersRoot.startsWith(process.env.KFA_HOME), "the payer lock lives under KFA_HOME");
+      assert.ok(dir.startsWith(process.env.KFA_HOME));
+      Object.assign(this, { genesis, owner, records: new Map(), locked: false });
+      longState.journal = this;
+    }
+    async acquire() { this.locked = true; }
+    async release() { this.locked = false; }
+    async clearTerminal() {}
+    budgetDebit() { return longState.debited; }
+    async putChannel(record) { this.records.set(record.channel, structuredClone(record)); }
+    state() { return { channels: [...this.records.values()] }; }
+  }
+  const allowOf = (c) => (c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap);
+  class LongSession {
+    static async open(cfg) {
+      assert.equal(cfg.topUpPlanck, "required");
+      assert.equal(typeof cfg.worstCaseTurnGn, "function");
+      assert.ok(cfg.enclaveKey instanceof Uint8Array && cfg.enclaveKey.length === 32);
+      assert.equal(cfg.modelIdentity.requestedSlug, "qwen/qwen3-8b");
+      assert.equal(cfg.modelIdentity.measuredRoot.length, 32);
+      assert.equal(cfg.budgetPlanck, longState.debited + cfg.maxChannelPlanck, "one channel's budget");
+      assert.ok(cfg.windowSeconds <= cfg.maxLockSeconds);
+      assert.equal(cfg.turnTimeoutSeconds, 300);
+      longState.cfg = cfg;
+      const refused = typeof longState.openError === "function" ? longState.openError(cfg) : longState.openError;
+      if (refused) throw refused;
+      return new LongSession(cfg);
+    }
+    constructor(cfg) {
+      Object.assign(this, { cfg, verified: 0, agg: 0n, channel: null, failed: false, rejected: false });
+    }
+    async turn(env, { requestId }) {
+      const cfg = this.cfg;
+      assert.equal(env.model, "qwen/qwen3-8b");
+      assert.match(requestId, /-\d+$/);
+      const worst = cfg.worstCaseTurnGn(env);
+      if (this.channel === null) {
+        // A bare open at the miner's reservation rate for the whole window, journaled before it is broadcast.
+        const capacity = capacities.get(cfg.miner);
+        const window = BigInt(cfg.windowSeconds);
+        const floor = capacity.rate * window * BigInt(api.consts.computeChannel.unconsentedReservationTariff);
+        const escrow = cfg.minChannelPlanck !== undefined && cfg.minChannelPlanck > floor ? cfg.minChannelPlanck : floor;
+        assert.ok(escrow <= cfg.maxChannelPlanck, "the escrow fits the cap");
+        const channel = u8aToHex(randomBytes(32));
+        const record = { channel, miner: cfg.miner, state: "opening", escrow: escrow.toString(), maxTurns: cfg.maxTurns, turns: 0 };
+        await cfg.journal.putChannel(record);
+        const failedOpen = typeof longState.openTxFails === "function" ? longState.openTxFails(cfg) : null;
+        const refusedOpen = typeof longState.openRefused === "function" ? longState.openRefused(cfg) : null;
+        if (failedOpen || refusedOpen) {
+          // Included with a dispatch error: the fee is paid, no channel exists; reconcile() closes the record.
+          // Refused by the submitter before signing: nothing was broadcast, so not even a fee.
+          if (failedOpen) chain.balance -= OPEN_FEE;
+          this.neverOpened = { ...record, state: "closed", note: "never opened" };
+          throw failedOpen ?? refusedOpen;
+        }
+        const unconfirmed = typeof longState.openUnconfirmed === "function" ? longState.openUnconfirmed(cfg) : null;
+        if (unconfirmed) {
+          // Sent and included, but its finality was not seen in time: the channel is open on chain, the session never
+          // went live, and the journal still says "opening".
+          chain.balance -= escrow + OPEN_FEE;
+          chain.channels.set(channel, { state: "Open", openedAt: chain.block, maxDuration: window, escrow, snapshotCap: capacity.rate, currentCap: capacity.cap, authoredOpenedAt: chain.block });
+          throw unconfirmed;
+        }
+        chain.balance -= escrow + OPEN_FEE;
+        chain.channels.set(channel, { state: "Open", openedAt: chain.block, maxDuration: window, escrow, snapshotCap: capacity.rate, currentCap: capacity.cap, authoredOpenedAt: chain.block });
+        await cfg.journal.putChannel({ ...record, state: "open", endBlock: (chain.block + window).toString() });
+        this.channel = channel;
+        if (longState.connectError) {
+          // Like the SDK's buy(): the channel is orphaned and never becomes live, so close() leaves it alone.
+          this.unusable = true;
+          await cfg.journal.putChannel({ ...record, state: "orphaned", note: `unusable after open: ${longState.connectError.message}` });
+          throw longState.connectError;
+        }
+      }
+      const c = chain.channels.get(this.channel);
+      // kfa sends a turn only once the channel could settle all the work so far and this turn.
+      if (this.verified > 0) assert.ok(this.agg + worst <= allowOf(c) * (chain.block - c.authoredOpenedAt), `turn ${this.verified} paced`);
+      longState.turns.push({ env, worst, block: chain.block });
+      if (longState.stopAt === this.verified) process.emit("SIGINT");
+      if (longState.rejectAt === this.verified && this.rejected === false) {
+        this.rejected = true;
+        throw new MinerTurnRejectedError(400, "prompt longer than the model's context");
+      }
+      if (longState.failAt === this.verified) {
+        this.failed = true;
+        throw new Error("miner stream ended before the terminal receipt");
+      }
+      const warm = env.max_tokens <= 64;
+      const gn = warm ? 3000n : (worst * 9n) / 10n;
+      this.verified++;
+      this.agg += gn;
+      const text = warm ? "hazırım" : "<think>\n\n</think>\n\nAylık ortalama 12,4 °C; en yağışlı ay Mart.";
+      const bytes = JSON.stringify(env).length;
+      // How long the miner held the turn: longState.busyMs[turn index] (its signed receive and done times).
+      const busyMs = longState.busyMs?.[this.verified - 1] ?? 20000;
+      clock.ms += busyMs;
+      const timing = { minerRecvMs: BigInt(clock.ms - busyMs), minerDoneMs: BigInt(clock.ms) };
+      return { requestId, channelId: this.channel, replayed: false, receipt: { gN: gn, output: new TextEncoder().encode(text), promptTokens: BigInt(Math.floor(bytes * 0.95)), completionTokens: 400n, ...timing } };
+    }
+    async close() {
+      if (this.neverOpened) await this.cfg.journal.putChannel(this.neverOpened);
+      if (this.channel !== null) {
+        const c = chain.channels.get(this.channel);
+        const record = this.cfg.journal.state().channels.find((x) => x.channel === this.channel);
+        if (this.unusable) {
+          // reconcile(): an Open channel that is not live stays orphaned
+        } else if (this.failed || longState.closeOrphan) {
+          await this.cfg.journal.putChannel({ ...record, state: "orphaned", note: "turn failed; left for timeout refund or the miner's force settlement" });
+        } else {
+          assert.ok(this.agg <= allowOf(c) * (chain.block - c.authoredOpenedAt), "settleable when closed");
+          chain.channels.delete(this.channel);
+          longState.closed = { agg: this.agg, escrow: c.escrow, turns: this.verified };
+          await this.cfg.journal.putChannel({ ...record, state: "closed", turns: this.verified });
+        }
+      }
+      return { debited: 0n, unresolved: [], channels: this.cfg.journal.state().channels };
+    }
+  }
+  const createLongSessionRuntime = async (cfg) => {
+    assert.equal(cfg.turnTimeoutSeconds, 300);
+    assert.match(cfg.endpoint, /^https:\/\//);
+    return {
+      finalizedBlock: async () => chain.block,
+      channel: async (id) => {
+        const c = chain.channels.get(u8aToHex(id));
+        return { block: chain.block, channel: c ? { ...c } : null };
+      },
+    };
+  };
   const sdk = {
     connectFlopApi: async (rpc, _rpc, options) => {
       assert.equal(options.expectedGenesisHash, TESTNET_GENESIS);
@@ -258,8 +403,14 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     } },
     computeChannel: {
       readMinerCapacity: async (_api, miner) => capacities.get(miner) ?? { block: chain.block, cap: 1000n, reserved: 0n, rate: 100n, free: 1000n, fits: true },
-      FlopChainSubmitter: class { constructor(_api, signer, waitForFinality) { assert.equal(waitForFinality, true); this.signer = signer; } },
+      FlopChainSubmitter: class {
+        constructor(_api, signer, waitForFinality) { assert.equal(waitForFinality, true); this.signer = signer; }
+        get payer() { return this.signer.address; }
+      },
       ComputeChannelChainClient: ChainClient,
+      LongSession, FileSpendJournal, createLongSessionRuntime, MinerTurnRejectedError,
+      encodeChatTurnEnvelope: (env) => new TextEncoder().encode(JSON.stringify(env)),
+      decodeTextTurnOutput: (bytes) => bytes,
     },
     runDirectSession: async (o) => {
       assert.equal(o.via, "force");
@@ -290,16 +441,17 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     chain.block += BigInt(Math.round(ms / 1160));
     if (chain.lagUntil !== null && clock.ms >= chain.lagUntil) chain.lag = 0n;
     if (chain.settleAt !== null && clock.ms >= chain.settleAt.ms) {
-      const { id, miner, escrow, indexDelayMs = 0 } = chain.settleAt;
+      const { id, miner, escrow, indexDelayMs = 0, gn } = chain.settleAt;
       chain.channels.delete(id);
       net.extra.set(miner, [...(net.extra.get(miner) ?? []), {
         channelId: id, paymentStatus: "PAID", status: "settled", escrow: escrow.toString(), minerPaid: ((escrow * 85n) / 100n).toString(),
         openedAt: clock.ms - 60e3, updatedAt: clock.ms, agent: "me", visibleAt: clock.ms + indexDelayMs,
+        ...(gn === undefined ? {} : { aggregateGn: String(gn) }),
       }]);
       chain.settleAt = null;
     }
   };
-  return { clock, chain, net, calls, api, capacities, deps: { sdk, fetch, now: () => clock.ms, sleep } };
+  return { clock, chain, net, calls, api, capacities, longState, deps: { sdk, fetch, now: () => clock.ms, sleep } };
 }
 
 let home;
@@ -639,6 +791,10 @@ test("spend: a payment the SDK could not confirm is watched, and counted when th
   assert.match(out, /SDK kurtarma: RECONCILIATION_UNKNOWN \(unknown\)/);
   assert.match(out, /Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı/);
   assert.match(out, /Miner ödemeyi zincire yazdı ✓ \(miner'a 0\.0425 FLOP\)/);
+  // FLOPScan's record gives the compute the SDK could not read: 623229 G_n × 0.00000002 ≈ 0.012464 vouchers (formatFlop truncates).
+  assert.match(out, /İşlenen hesaplama: 623229 G_n, voucher ≈ 0\.012464 \(FLOPScan kaydından\)\./);
+  assert.match(out, /İşlenen hesaplama: 623229 G_n, voucher ≈ 0\.012464\. Voucher işlenen hesaplamaya göre yazılır/);
+  assert.doesNotMatch(out, /6 saat boyunca seçilmeyecek/, "a pending payment is not held against the miner");
   assert.doesNotMatch(out, /Kanal kapalı; kilitli para kalmadı/);
   assert.match(out, /Özet: 1 oturum tamam, 0 olmadı\. Harcanan: 0\.0500 FLOP\./);
   assert.equal(w.calls.some((c) => c[0] === "timeout"), false);
@@ -822,17 +978,105 @@ test("claim: a nonce below the address's previous one is raised once and retried
 
 test("an unreachable RPC gets a plain message", async () => {
   const w = world();
-  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async () => {
-    throw new Error("RPC unreachable: could not connect to wss://testnet.flop.network: RPC unreachable: connection to wss://testnet.flop.network timed out after 60 seconds");
+  const urls = [];
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async (rpc) => {
+    urls.push(rpc);
+    throw new Error(`RPC unreachable: could not connect to ${rpc}: RPC unreachable: connection to ${rpc} timed out after 60 seconds`);
   } } };
   const start = w.clock.ms;
   const { code, out } = await run(w, ["status", "--keystore", keystore]);
   assert.equal(code, 1);
-  assert.match(out, /Hata: FLOP ağına bağlanılamadı \(wss:\/\/testnet\.flop\.network\): ağ şu an çok yavaş/);
+  assert.match(out, /Hata: FLOP ağına bağlanılamadı \(testnet\.flop\.network, flop-testnet-rpc\.publicnode\.com, flop-testnet-rpc\.rubynodes\.io\): ağ şu an çok yavaş/);
   assert.equal(process.env.FLOP_RPC_TIMEOUT_MS, "60000");
-  // Tried again with growing pauses (10, 20, 40, 60, 60, 60 s) for about five minutes before giving up.
+  // Each round tries the official endpoint, then the two backups; the rounds go again with growing pauses
+  // (10, 20, 40, 60, 60, 60 s) for about five minutes before giving up. The backups are named in the first round only.
   assert.equal((out.match(/Ağa bağlanılamadı; \d+ sn sonra tekrar denenecek/g) ?? []).length, 6, out);
+  assert.equal((out.match(/yanıt vermedi; yedek uç deneniyor/g) ?? []).length, 2, out);
+  assert.equal(urls.length, 21);
+  assert.deepEqual(urls.slice(0, 4), ["wss://testnet.flop.network", "wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.rubynodes.io", "wss://testnet.flop.network"]);
   assert.equal(w.clock.ms - start, 250e3);
+});
+
+test("a named --rpc is used alone, without the backups", async () => {
+  const w = world();
+  const urls = [];
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async (rpc) => {
+    urls.push(rpc);
+    throw new Error(`RPC unreachable: could not connect to ${rpc}: [object ErrorEvent]`);
+  } } };
+  const { code, out } = await run(w, ["status", "--keystore", keystore, "--rpc", "wss://rpc.example.org"]);
+  assert.equal(code, 1);
+  assert.match(out, /Hata: FLOP ağına bağlanılamadı \(wss:\/\/rpc\.example\.org\): ağ şu an çok yavaş/);
+  assert.doesNotMatch(out, /yedek/);
+  assert.equal(urls.length, 7);
+  assert.ok(urls.every((u) => u === "wss://rpc.example.org"), urls.join(" "));
+});
+
+test("without --rpc, an official endpoint that does not connect falls back to a community one at once", async () => {
+  const w = world();
+  const create = w.deps.sdk.FlopClient.createWithKeypair;
+  const urls = [];
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async (rpc, ...a) => {
+    urls.push(rpc);
+    if (rpc === "wss://testnet.flop.network") throw new Error("RPC unreachable: could not connect to wss://testnet.flop.network: [object ErrorEvent]");
+    return create(rpc, ...a);
+  } } };
+  const start = w.clock.ms;
+  const { code, out } = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(code, 0, out);
+  assert.deepEqual(urls, ["wss://testnet.flop.network", "wss://flop-testnet-rpc.publicnode.com"]);
+  assert.match(out, /Ağa bağlanılıyor: wss:\/\/testnet\.flop\.network/);
+  assert.match(out, /testnet\.flop\.network yanıt vermedi; yedek uç deneniyor: wss:\/\/flop-testnet-rpc\.publicnode\.com/);
+  assert.match(out, /Yedek RPC ucuna bağlanıldı: wss:\/\/flop-testnet-rpc\.publicnode\.com \(FLOP testnet olduğu doğrulandı/);
+  assert.match(out, /Bakiye: 2(\.0+)? FLOP/);
+  assert.equal(w.clock.ms - start, 0, "no pause before a backup");
+});
+
+test("a backup serving another chain is left out; the next backup is used", async () => {
+  const w = world();
+  const create = w.deps.sdk.FlopClient.createWithKeypair;
+  const urls = [];
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async (rpc, ...a) => {
+    urls.push(rpc);
+    if (rpc === "wss://testnet.flop.network") throw new Error("RPC unreachable: could not connect to wss://testnet.flop.network: 1006:: Abnormal Closure");
+    if (rpc === "wss://flop-testnet-rpc.publicnode.com") {
+      throw Object.assign(new Error(`genesis mismatch: ${rpc} serves genesis 0x${"01".repeat(32)}, expected ${TESTNET_GENESIS}`), { code: "GENESIS_MISMATCH" });
+    }
+    return create(rpc, ...a);
+  } } };
+  const { code, out } = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(code, 0, out);
+  assert.deepEqual(urls, ["wss://testnet.flop.network", "wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.rubynodes.io"]);
+  assert.match(out, /flop-testnet-rpc\.publicnode\.com başka bir zincir sunuyor; bu çalıştırmada kullanılmayacak/);
+  assert.match(out, /Yedek RPC ucuna bağlanıldı: wss:\/\/flop-testnet-rpc\.rubynodes\.io/);
+});
+
+test("the official endpoint serving another chain stops at once, without trying the backups", async () => {
+  const w = world();
+  const urls = [];
+  w.deps.sdk = { ...w.deps.sdk, FlopClient: { createWithKeypair: async (rpc) => {
+    urls.push(rpc);
+    throw Object.assign(new Error(`genesis mismatch: ${rpc} serves genesis 0x${"01".repeat(32)}, expected ${TESTNET_GENESIS}`), { code: "GENESIS_MISMATCH" });
+  } } };
+  const { code, out } = await run(w, ["status", "--keystore", keystore]);
+  assert.equal(code, 1);
+  assert.deepEqual(urls, ["wss://testnet.flop.network"]);
+  assert.match(out, /genesis mismatch/);
+});
+
+test("miners: the read-only connection falls back too", async () => {
+  const w = world();
+  const connect = w.deps.sdk.connectFlopApi;
+  const urls = [];
+  w.deps.sdk = { ...w.deps.sdk, connectFlopApi: async (rpc, ...a) => {
+    urls.push(rpc);
+    if (rpc === "wss://testnet.flop.network") throw new Error("RPC unreachable: could not connect to wss://testnet.flop.network: 503");
+    return connect(rpc, ...a);
+  } };
+  const { code, out } = await run(w, ["miners", "--no-github"]);
+  assert.equal(code, 0, out);
+  assert.deepEqual(urls, ["wss://testnet.flop.network", "wss://flop-testnet-rpc.publicnode.com"]);
+  assert.match(out, /Yedek RPC ucuna bağlanıldı: wss:\/\/flop-testnet-rpc\.publicnode\.com/);
 });
 
 test("claim: a rate-limited faucet (429 page) keeps the request for later and prints no HTML", async () => {
@@ -1207,7 +1451,8 @@ test("the first connection is tried again with growing pauses until the RPC answ
     return create(...a);
   } } };
   const start = w.clock.ms;
-  const { code, out } = await run(w, ["status", "--keystore", keystore]);
+  // A named endpoint is used alone, so the same endpoint is tried again after each pause.
+  const { code, out } = await run(w, ["status", "--keystore", keystore, "--rpc", "wss://testnet.flop.network"]);
   assert.equal(code, 0, out);
   assert.match(out, /Ağa bağlanılamadı; 10 sn sonra tekrar denenecek \(en çok ~5 dk\)/);
   assert.match(out, /Ağa bağlanılamadı; 20 sn sonra tekrar denenecek/);
@@ -1556,4 +1801,317 @@ test("claim: a saved request already paid in an earlier run makes way for a new 
   assert.equal(asked[0], saved, "the saved request first");
   assert.notEqual(asked[1], saved, "then a new one");
   assert.equal(journalOf().faucet, null);
+});
+
+// ---------- multi-turn sessions (--turns) ----------
+
+const TARIFF = 41335978835n; // testnet unconsentedReservationTariff
+function longWorld(long = {}) {
+  const w = world({ long });
+  w.api.consts.computeChannel.unconsentedReservationTariff = TARIFF;
+  w.capacities.set(GOOD.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  return w;
+}
+const longArgs = (...more) => ["spend", "--keystore", keystore, "--yes", "--no-github", "--turns", "3", "--sessions", "1", "--budget", "1", "--max-per-session", "0.6", ...more];
+
+test("--turns: one bare-opened channel, a short first turn, then the table and follow-ups, paced, and a paid cooperative close", async () => {
+  const w = longWorld();
+  const start = w.chain.balance;
+  const { code, out } = await run(w, longArgs());
+  assert.equal(code, 0, out);
+  const cfg = w.longState.cfg;
+  assert.equal(cfg.miner, GOOD.address);
+  assert.equal(cfg.maxTurns, 6, "the warm-up, 3 turns and two spare");
+  // 3 turns of ~1.47M G_n at 20000 G_n a block, then the 300-block turn timeout and a 40-block margin.
+  assert.ok(cfg.windowSeconds > 500 && cfg.windowSeconds < 620, String(cfg.windowSeconds));
+  assert.match(out, /\[1\] miner08\.95-216-35-23\.sslip\.io · qwen\/qwen3-8b · çok turlu: 3 tur planlandı · pencere \d+ blok/);
+  assert.match(out, /Kanal açık \(0x[0-9a-f]{64}\)\. Miner yanıt verdi: hazırım/);
+  const turns = w.longState.turns;
+  assert.equal(turns[0].env.max_tokens, 64);
+  assert.ok(turns[0].env.messages[0].content.startsWith("Merhaba!"));
+  assert.ok(turns[0].env.messages[0].content.endsWith(" /no_think"));
+  assert.equal(turns[1].env.messages.length, 1);
+  assert.match(turns[1].env.messages[0].content, /\ndate,temp_c,humidity_pct,pressure_hpa,wind_kmh,rain_mm\n/);
+  assert.ok(turns[1].env.messages[0].content.length > 30000);
+  // Later turns carry the table turn, its answer (reasoning removed) and the new question.
+  const third = turns.at(-1).env.messages;
+  assert.equal(third[0].content, turns[1].env.messages[0].content);
+  assert.equal(third[1].role, "assistant");
+  assert.equal(third[1].content, "Aylık ortalama 12,4 °C; en yağışlı ay Mart.");
+  assert.ok(third.at(-1).content.startsWith("Yağışlı günlerle kuru günleri karşılaştır") || third.at(-1).content.startsWith("Tablodan aylık"), third.at(-1).content.slice(0, 40));
+  // Long prompts, short replies: 256 tokens by default, and every question asks for a short answer.
+  assert.ok(turns.slice(1).every((x) => x.env.max_tokens === 256));
+  assert.ok(turns.slice(1).every((x) => x.env.messages.at(-1).content.endsWith("Yanıtını kısa tut: en fazla ~120 kelime. /no_think")));
+  assert.ok(turns[2].block > turns[1].block, "the next turn waited for the channel's allowance");
+  assert.match(out, /1\. tur ✓ \d+ G_n · toplam \d+ G_n · voucher ≈ 0\.\d{6} · \d+ sn/);
+  assert.match(out, /2\. tur için ~\d+ dk bekleniyor/);
+  const closed = w.longState.closed;
+  assert.ok(closed && closed.turns >= 3, JSON.stringify(closed, (k, v) => (typeof v === "bigint" ? String(v) : v)));
+  assert.match(out, new RegExp(`Tamam ✓ çok turlu oturum kapandı: ${closed.turns - 1} tur, işlenen hesaplama ${closed.agg} G_n`), "the warm-up is not counted");
+  // The session banks its work after the planned turns.
+  assert.equal(closed.turns - 1, 3);
+  assert.match(out, /Planlanan turlar tamam; yapılan iş kaybolmasın diye kanal şimdi kapatılıp ödetiliyor\./);
+  assert.match(out, new RegExp(`İşlenen hesaplama: ${closed.agg} G_n`));
+  const journal = JSON.parse(readFileSync(join(home, `journal-${agent.address}.json`), "utf8"));
+  const entry = journal.channels.at(-1);
+  assert.equal(entry.kind, "long");
+  assert.equal(entry.status, "settled");
+  assert.equal(entry.cooperative, true);
+  assert.equal(entry.aggregateGn, String(closed.agg));
+  assert.equal(entry.escrow, String(closed.escrow));
+  assert.equal(entry.turns, closed.turns);
+  assert.equal(w.chain.balance, start - closed.escrow - OPEN_FEE);
+});
+
+test("--turns: a turn that fails mid-session leaves the channel to its timeout; recover refunds it once the window is over", async () => {
+  const w = longWorld({ failAt: 2 });
+  const { code, out } = await run(w, longArgs());
+  assert.equal(code, 0, out);
+  assert.match(out, /2\. tur olmadı: miner stream ended before the terminal receipt/);
+  assert.match(out, /miner08\.95-216-35-23\.sslip\.io turu yarıda kesti; 6 saat boyunca seçilmeyecek\./);
+  assert.match(out, /\[1\] Kanal kapanışı doğrulanamadı \(turn failed; left for timeout refund or the miner's force settlement\)\. 1 tur, \d+ G_n işlendi/);
+  const journal = JSON.parse(readFileSync(join(home, `journal-${agent.address}.json`), "utf8"));
+  const entry = journal.channels.at(-1);
+  assert.equal(entry.status, "failed");
+  assert.ok(entry.channelId);
+  const channel = w.chain.channels.get(entry.channelId);
+  assert.equal(channel.state, "Open");
+  w.chain.block = channel.openedAt + channel.maxDuration + 1n;
+  const back = await run(w, ["recover", "--keystore", keystore, "--send"]);
+  assert.equal(back.code, 0, back.out);
+  assert.deepEqual(w.calls.filter((c) => c[0] === "timeout").map((c) => c[1]), [entry.channelId]);
+});
+
+test("--turns: a miner whose session cannot open costs nothing and the next miner gets the session", async () => {
+  let opens = 0;
+  const w = longWorld({ openError: () => (opens++ === 0 ? new Error("miner registration is not active at finality") : null) });
+  w.capacities.set(PRICEY.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const start = w.chain.balance;
+  // PRICEY was paid only for 0.9 FLOP sessions (its minimum), so the cap lets it in.
+  const { code, out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açılmadı \(miner registration is not active at finality\); ödeme yapılmadı/);
+  const starts = [...out.matchAll(/\[1\] (\S+) · qwen\/qwen3-8b · çok turlu/g)].map((m) => m[1]);
+  assert.equal(starts.length, 2);
+  assert.notEqual(starts[0], starts[1], "the next miner");
+  assert.equal(opens, 2);
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+  assert.equal(w.chain.balance, start - w.longState.closed.escrow - OPEN_FEE, "only the second miner's session was paid");
+});
+
+test("--turns: a turn refused before it was served is sent once more, shorter", async () => {
+  const w = longWorld({ rejectAt: 1 });
+  const { code, out } = await run(w, longArgs());
+  assert.equal(code, 0, out);
+  assert.match(out, /Miner turu reddetti; geçmiş kısaltılıp bir kez daha deneniyor\./);
+  const tables = w.longState.turns.filter((x) => x.env.messages.length === 1 && x.env.max_tokens === 256);
+  assert.equal(tables.length, 2);
+  assert.ok(tables[1].env.messages[0].content.length < tables[0].env.messages[0].content.length * 0.75);
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+});
+
+test("--turns: the first Ctrl+C stops after the running turn and still closes the channel paid", async () => {
+  const w = longWorld({ stopAt: 1 });
+  const { code, out } = await run(w, longArgs("--sessions", "3"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Durduruluyor: süren tur bitince kanal kapatılacak/);
+  assert.match(out, /Durdurma istendi; yeni tur yok\./);
+  assert.equal(w.longState.closed.turns, 2, "the warm-up and the table turn");
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı: 1 tur/);
+  assert.doesNotMatch(out, /\[2\]/, "no further session");
+  assert.equal(process.listenerCount("SIGINT"), 0, "the handler is gone after the run");
+});
+
+test("--turns: refused with --prompt or --input-tokens 0, or outside 2–40; miners too slow or too dear say why", async () => {
+  const w = longWorld();
+  let r = await run(w, longArgs("--prompt", "Merhaba"));
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /--turns ölçüm tablosuyla çalışır/);
+  r = await run(w, longArgs("--input-tokens", "0"));
+  assert.match(r.out, /--turns ölçüm tablosuyla çalışır/);
+  r = await run(w, ["spend", "--keystore", keystore, "--yes", "--turns", "41"]);
+  assert.match(r.out, /--turns için 2 ile 40 arasında bir tam sayı yazın \(yazılan: 41\)/);
+  // A cap below two turns' window: the plan says what it would take.
+  const slow = longWorld();
+  r = await run(slow, ["spend", "--keystore", keystore, "--yes", "--no-github", "--all", "--turns", "3", "--sessions", "1", "--budget", "1", "--max-per-session", "0.1"]);
+  assert.match(r.out, /miner08\.95-216-35-23\.sslip\.io: en az 0\.\d{4} FLOP gerekiyor \(oturum sınırının üstünde\)/);
+  assert.match(r.out, /pc2-flop\.a8journey\.com: kanal hızı düşük: iki tur bile en uzun oturum süresine sığmıyor/);
+});
+
+test("--turns: a miner that does not serve the channel it was opened for leaves it to its timeout, and the run stops after two such", async () => {
+  const w = longWorld({ connectError: new Error("miner has no channel authentication challenge") });
+  w.capacities.set(PRICEY.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  w.chain.balance = parseFlop("5");
+  const { code, out } = await run(w, longArgs("--sessions", "3", "--budget", "3", "--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açıldı ama miner hizmet vermedi: miner has no channel authentication challenge/);
+  assert.match(out, /\[1\] Miner kanalda hizmet vermedi; ödeme kanalda kilitli ve pencere bitince \(~\d+ dk\) iade edilir/);
+  assert.doesNotMatch(out, /Kanal kapatılıyor/, "no cooperative close to wait for");
+  assert.match(out, /pc2-flop\.a8journey\.com açılan kanalda hizmet vermedi; 6 saat boyunca seçilmeyecek\.|miner08\.95-216-35-23\.sslip\.io açılan kanalda hizmet vermedi/);
+  assert.match(out, /Üst üste 2 oturum olmadı|2 oturum/);
+  const journal = JSON.parse(readFileSync(join(home, `journal-${agent.address}.json`), "utf8"));
+  const failed = journal.channels.filter((c) => c.kind === "long" && c.status === "failed");
+  assert.equal(failed.length, 2, "two channels wait for their refunds");
+  assert.ok(failed.every((c) => w.chain.channels.get(c.channelId)?.state === "Open"));
+});
+
+test("--turns: a miner that refuses for its minimum is not cooled down; its server keeps the minimum, and the next session pays it", async () => {
+  const refusal = 'https://miner08.95-216-35-23.sslip.io/session/open → 402 {"error":"escrow_below_miner_minimum","minEscrowFlop":"1.5","actualEscrowFlop":"0.464","recommendedEscrowFlop":"5.0","feeMultiplier":100,"whaleTier":false}';
+  const w = longWorld({ connectError: new Error(refusal) });
+  w.chain.balance = parseFlop("10");
+  const first = await run(w, longArgs("--max-per-session", "2", "--budget", "4"));
+  assert.equal(first.code, 0, first.out);
+  assert.match(first.out, /\[1\] Miner bu ödemeyle hizmet vermiyor: kanal başına en az 1\.5000 FLOP istiyor \(bu kanal 0\.\d{4} FLOP/);
+  assert.match(first.out, /Bu miner oturum başına en az 1\.5000 FLOP istiyor/);
+  assert.match(first.out, /Aynı sunucudaki \d+ miner için de bu asgari tutar hatırlanacak\./);
+  assert.doesNotMatch(first.out, /6 saat boyunca seçilmeyecek/, "a minimum is not a fault");
+  const minimums = JSON.parse(readFileSync(join(home, "miner-minimums.json"), "utf8"));
+  assert.equal(minimums[GOOD.address].min, parseFlop("1.5").toString());
+  assert.equal(minimums[SECOND.address].min, parseFlop("1.5").toString(), "the same server's miner");
+  // Next run: the minimum is escrowed (above the window's floor), and the window it pays for holds more turns.
+  w.longState.connectError = null;
+  const second = await run(w, longArgs("--max-per-session", "2", "--budget", "4"));
+  assert.equal(second.code, 0, second.out);
+  assert.equal(w.longState.cfg.minChannelPlanck, parseFlop("1.5"));
+  assert.equal(w.longState.closed.escrow, parseFlop("1.5"));
+  // The minimum is paid, but the session still banks its work after the 3 turns asked.
+  const planned = Number(/çok turlu: (\d+) tur planlandı/.exec(second.out)[1]);
+  assert.equal(planned, 3);
+  assert.match(second.out, /ödeme 1\.5000 FLOP/);
+  assert.match(second.out, /Tamam ✓ çok turlu oturum kapandı/);
+});
+
+test("recover: a refund whose fee is more than the channel holds is not sent", async () => {
+  const w = longWorld({ failAt: 1 });
+  const { code } = await run(w, longArgs());
+  assert.equal(code, 0);
+  const journal = JSON.parse(readFileSync(join(home, `journal-${agent.address}.json`), "utf8"));
+  const entry = journal.channels.at(-1);
+  const channel = w.chain.channels.get(entry.channelId);
+  w.chain.block = channel.openedAt + channel.maxDuration + 1n;
+  // At 100x a timeout costs more than this small channel holds.
+  w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: channel.escrow + 1n }) }) } };
+  const back = await run(w, ["recover", "--keystore", keystore, "--send"]);
+  assert.equal(back.code, 0, back.out);
+  assert.match(back.out, /İade ücreti şu an \(~\d+\.\d{4} FLOP\) kanaldaki tutardan \(\d+\.\d{4} FLOP\) fazla; iade gönderilmedi/);
+  assert.match(back.out, /iade ücreti kanaldaki tutardan fazla; ücret düşünce gönderilir/);
+  assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 0);
+  // Once fees fall it goes out.
+  w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: channel.escrow / 10n }) }) } };
+  const later = await run(w, ["recover", "--keystore", keystore, "--send"]);
+  assert.equal(later.code, 0, later.out);
+  assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 1);
+});
+
+test("--turns: an open that lands as a failed transaction (capacity filled first) says its fee was paid, and the next miner gets the session", async () => {
+  let opens = 0;
+  const w = longWorld({ openTxFails: () => (opens++ === 0 ? new Error("computeChannel.MinerCapacityFullyReserved: D-0542: the miner's live capacity reservations leave no room for this channel's rate.") : null) });
+  w.capacities.set(PRICEY.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const { code, out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açılamadı \(computeChannel\.MinerCapacityFullyReserved: D-0542[^)]*\); ödeme yapılmadı ama açma işleminin ücreti ödendi\. Sıradaki miner deneniyor\./);
+  assert.doesNotMatch(out, /Kanal açıldı ama miner hizmet vermedi/);
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+});
+
+test("--turns: a turn that kept the miner busy past 150 s ends the session after it, closed and paid", async () => {
+  // Turn indexes count the warm-up as 0: the table turn is 1, the next one 2.
+  const w = longWorld({ busyMs: { 0: 3000, 1: 140000, 2: 209000 } });
+  const { code, out } = await run(w, longArgs("--turns", "6", "--max-per-session", "2", "--budget", "2"));
+  assert.equal(code, 0, out);
+  assert.match(out, /1\. tur ✓ .* · 14\d sn/, "140 s is under the limit");
+  assert.match(out, /Miner yavaşladı \(son tur 209 sn\); yapılan iş kaybolmasın diye kanal şimdi kapatılıyor\./);
+  assert.match(out, /miner08\.95-216-35-23\.sslip\.io çok yavaş; sonraki oturumlar başka miner'a gitsin diye 6 saat seçilmeyecek\./);
+  assert.doesNotMatch(out, /3\. tur gönderiliyor/);
+  assert.equal(w.longState.closed.turns, 3, "the warm-up and two turns, closed cooperatively");
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı: 2 tur/);
+});
+
+// ---------- 0.1.24: opens the SDK refused to sign ----------
+
+const STALE = "the RPC node's finalized head is 42.184 s old (limit 16 s, a quarter of the 64-block spend era); the node lags or this machine's clock is off. Refusing to sign a spend";
+
+test("--turns: an open the SDK refused to sign (stale RPC head) says nothing was paid and tries the same miner again", async () => {
+  const miners = [];
+  const w = longWorld({ openRefused: (cfg) => {
+    miners.push(cfg.miner);
+    return miners.length === 1 ? new Error(STALE) : null;
+  } });
+  const start = w.chain.balance;
+  const { code, out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride olduğu için FLOP'un SDK'sı işlemi imzalamadı \(the RPC node's finalized head is 42\.184 s old .*Refusing to sign a spend\)\. Hiçbir şey gönderilmedi, ücret ödenmedi; 30 sn sonra yeniden denenecek\./);
+  assert.doesNotMatch(out, /açma işleminin ücreti ödendi/);
+  assert.doesNotMatch(out, /6 saat/);
+  assert.equal(miners.length, 2, out);
+  assert.equal(miners[0], miners[1], "the same miner again");
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+  assert.ok(start - w.chain.balance > 0n);
+});
+
+test("--turns: five unsigned opens in a row stop the run and name another RPC endpoint", async () => {
+  let opens = 0;
+  const w = longWorld({ openRefused: () => { opens++; return new Error(STALE); } });
+  const start = w.chain.balance;
+  const { out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(opens, 5, out);
+  assert.equal((out.match(/ücret ödenmedi; 30 sn sonra yeniden denenecek/g) ?? []).length, 4, out);
+  assert.match(out, /Bağlanılan RPC ucunun zincir görünümü üst üste 5 kez geride kaldı; hiçbir şey ödenmedi\. Birkaç dakika sonra yeniden çalıştır; sürerse başka bir uç için komutun sonuna --rpc wss:\/\/flop-testnet-rpc\.publicnode\.com ekle\./);
+  assert.doesNotMatch(out, /Tamam ✓/);
+  assert.equal(w.chain.balance, start, "nothing paid, not even a fee");
+});
+
+test("an open the SDK refused to sign is no failure: nothing was sent, no refund is awaited, and the session goes to the same miner again", async () => {
+  const w = world();
+  const runDirect = w.deps.sdk.runDirectSession;
+  const miners = [];
+  w.deps.sdk = { ...w.deps.sdk, runDirectSession: async (o) => {
+    miners.push(o.miner);
+    if (miners.length === 1) {
+      // Like the SDK: the intent is persisted, then forceOpen's submitter refuses before signing, and the session
+      // reports the open's outcome as unknown with the refusal as its cause.
+      const id = randomBytes(32);
+      await o.onPrepared({ version: 1, channelId: u8aToHex(id), sessionSeed: "0xsecretseed", escrow: o.maxFlop.toString(), miner: o.miner, model: o.model });
+      throw Object.assign(new Error("open submission outcome unknown; retain the original intent and reconcile before retrying"), { channelId: id, cause: new Error(STALE) });
+    }
+    return runDirect(o);
+  } };
+  const start = w.clock.ms;
+  const { code, out } = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride[^\n]*ücret ödenmedi; 30 sn sonra yeniden denenecek\./);
+  assert.doesNotMatch(out, /Oturum başarısız|İade için bekleniyor|Kanal kayıtta/);
+  assert.equal(miners.length, 2, out);
+  assert.equal(miners[0], miners[1], "the same miner again");
+  assert.match(out, /\[1\] Tamam ✓/);
+  const statuses = journalOf().channels.map((c) => c.status).sort();
+  assert.deepEqual(statuses, ["closed", "settled"]);
+  assert.ok(w.clock.ms - start >= 30e3);
+});
+
+test("--turns: a miner closed early for a slow turn sits out the rest of the run too, not only later runs", async () => {
+  const w = longWorld({ busyMs: { 0: 3000, 1: 209000 } });
+  w.capacities.set(PRICEY.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2", "--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  const first = /\[1\] (\S+) ·/.exec(out)?.[1];
+  const second = /\[2\] (\S+) ·/.exec(out)?.[1];
+  assert.ok(first && second, out);
+  assert.ok(out.includes(`${first} çok yavaş; sonraki oturumlar başka miner'a gitsin diye 6 saat seçilmeyecek.`), out);
+  assert.notEqual(second, first, "the slow miner is not picked again in the same run");
+});
+
+test("--turns: an open whose outcome was not confirmed in time is not held against the miner, and the refund wait shows the real window", async () => {
+  const w = longWorld({ openUnconfirmed: () => Object.assign(new Error("Transaction outcome unconfirmed (Timeout, 0x30e0bfd1cc2e04e455f7d365ce4f85414ee4584eac30e3593a2ecfb8df5a3c0f); reconcile finalized state before retrying the original intent"), { code: "TRANSACTION_UNCONFIRMED" }) });
+  const { code, out } = await run(w, longArgs());
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında doğrulanamadı \(Transaction outcome unconfirmed \(Timeout, 0x30e0bfd1/);
+  assert.match(out, /\[1\] Kanal açılışı doğrulanamadı; miner'ın suçu değil, ağ yavaş\. Kanal açıldıysa ödeme kilitli kalır ve pencere bitince \(~\d+ dk\) iade edilir/);
+  const min = Number(/pencere bitince \(~(\d+) dk\)/.exec(out)[1]);
+  assert.ok(min >= 5, `the channel's window, not ~1 min: ${min}`);
+  assert.doesNotMatch(out, /hizmet vermedi|6 saat/);
+  assert.match(out, /Kanal kayıtta: 0x/);
+  const saved = journalOf().channels.find((c) => c.kind === "long");
+  assert.equal(saved.status, "failed");
+  assert.match(String(saved.endBlock), /^\d+$/);
 });

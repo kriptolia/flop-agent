@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION
+  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
+  planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, WARM_UP,
 } from "../lib.mjs";
+import { hexToU8a } from "@polkadot/util";
 
 const A = "5FNcP6DJeVoxipbzDsv77sHPQQnB93JcRK4yWnA4857pnJhU";
 const B = "5CLZPDADxCbkvpVnYRb4yCQ5KX7VbzCeqnGZyHwruzB4YTjF";
@@ -332,4 +334,134 @@ test("a miner with half or more of its latest channels still open is swamped; fe
   assert.equal(reasonText(makeT("tr"), "swamped:12/22"), "aşırı yüklü (son kanallarından 12/22 hâlâ açık)");
   assert.equal(flopscanGate(summarizeFlopscan(rec([...many(5, paid), ...many(9, open)]), NOW4)), null, "under 20 records");
   assert.equal(flopscanGate(summarizeFlopscan(rec([...many(15, paid), ...many(10, open)]), NOW4)), null, "10 of 25 open");
+});
+
+test("a turn's G_n follows the miner's meter: 2·P per token plus attention over the context", () => {
+  // 17 Dec, Qwen3-14B: a ~16.6k-token table turn with a full reply metered 623,229 G_n.
+  const att = attentionPerMillion("qwen/qwen3-14b", 30n);
+  assert.equal(att, 819n);
+  const gn = turnGnEstimate({ gnPerToken: 30n, attention: att, promptTokens: 16600, completionTokens: 1024 });
+  assert.ok(gn > 600000n && gn < 700000n, String(gn));
+  // A near-full context: attention adds about half again.
+  const full = turnGnEstimate({ gnPerToken: 30n, attention: att, promptTokens: 37000, completionTokens: 1024 });
+  assert.ok(full > 1700000n && full < 1800000n, String(full));
+  assert.equal(attentionPerMillion("qwen/qwen3-8b", 17n), 590n);
+  assert.equal(attentionPerMillion("some/other-model", 20n), 1000n, "price / 20000 per step");
+});
+
+test("a multi-turn session holds its turns, a turn timeout and a margin, within the window, time and money limits", () => {
+  const tariff = 41335978835n; // testnet unconsentedReservationTariff (atoms per G_n of window)
+  const base = { rate: 5438n, cap: 9000n, turnGn: 1760000n, tariff, maxBlocks: 3600n, maxWallBlocks: 6000n, turnBlocks: 300n, safetyBlocks: 40n };
+  const ten = planLongSession({ ...base, turns: 10, maxEscrow: parseFlop("2") });
+  assert.equal(ten.turns, 10);
+  assert.equal(ten.window, 3237n + 340n);
+  assert.equal(ten.escrow, 5438n * ten.window * tariff);
+  assert.equal(formatFlop(ten.escrow, 2), "0.80");
+  assert.equal(ten.targetGn, 17600000n);
+  // Vouchers (2e-8 FLOP per G_n) against the payment: about 44%, where a one-question session gets well under 1%.
+  const ratio = Number((ten.targetGn * 20000000000n * 1000n) / ten.escrow) / 1000;
+  assert.ok(ratio > 0.4 && ratio < 0.48, String(ratio));
+  // The per-session cap shortens the window: 0.5 FLOP holds 5 turns at this rate.
+  const capped = planLongSession({ ...base, turns: 10, maxEscrow: parseFlop("0.5") });
+  assert.equal(capped.turns, 5);
+  assert.ok(capped.escrow <= parseFlop("0.5"));
+  // The allowance runs at min(rate, cap).
+  const slowCap = planLongSession({ ...base, cap: 2000n, turns: 10, maxEscrow: parseFlop("2") });
+  assert.equal(slowCap.allowRate, 2000n);
+  assert.equal(slowCap.turns, Number(((3600n - 340n) * 2000n) / 1760000n));
+  // Too slow for two turns in the longest window, or too dear: no plan, and what two turns would cost.
+  const slow = planLongSession({ ...base, rate: 800n, cap: 800n, turns: 10, maxEscrow: parseFlop("5") });
+  assert.equal(slow.reason, "slow_rate");
+  const dear = planLongSession({ ...base, turns: 10, maxEscrow: parseFlop("0.1") });
+  assert.equal(dear.reason, "escrow");
+  assert.equal(dear.need, 5438n * (ceilDivTest(2n * 1760000n, 5438n) + 340n) * tariff);
+  assert.equal(planLongSession({ ...base, rate: 0n, turns: 4, maxEscrow: UNIT }).reason, "no_rate");
+});
+
+function ceilDivTest(a, b) {
+  return (a + b - 1n) / b;
+}
+
+test("a turn's history keeps the table turn and the latest questions and answers that fit", () => {
+  const tokensOf = (text) => text.length;
+  const table = { question: "T".repeat(1000), answer: "A".repeat(100) };
+  const pairs = [1, 2, 3, 4].map((i) => ({ question: `q${i}`.padEnd(50, "."), answer: `a${i}`.padEnd(200, ".") }));
+  const all = turnMessages({ table, pairs, question: "next?", budgetTokens: 5000, tokensOf });
+  assert.equal(all.messages.length, 2 + 8 + 1);
+  assert.equal(all.dropped, 0);
+  assert.deepEqual(all.messages.at(-1), { role: "user", content: "next?" });
+  const some = turnMessages({ table, pairs, question: "next?", budgetTokens: 1100 + 5 + 2 * 250, tokensOf });
+  assert.equal(some.dropped, 2);
+  assert.equal(some.messages[2].content, pairs[2].question, "the oldest go first");
+  assert.equal(some.messages[0].role, "user");
+  assert.equal(some.messages[1].role, "assistant");
+  const none = turnMessages({ table, pairs, question: "next?", budgetTokens: 1200, tokensOf });
+  assert.equal(none.messages.length, 3);
+  // The table turn without an answer yet.
+  assert.equal(turnMessages({ table: { question: "x" }, pairs: [], question: "y", budgetTokens: 99, tokensOf }).messages.length, 2);
+});
+
+test("a reply as history loses its reasoning block and a leaked role line, keeping its own lines", () => {
+  assert.equal(historyText("<think>\n\n</think>\n\nOrtalama 12,4 °C.\nEn yağışlı ay: Mart."), "Ortalama 12,4 °C.\nEn yağışlı ay: Mart.");
+  // 20 December, a 14B miner: the reply began with a bare closing tag.
+  assert.equal(historyText("</think> # Hava İstasyonu Raporu"), "# Hava İstasyonu Raporu");
+  assert.equal(cleanReply("</think> # Hava İstasyonu Raporu"), "# Hava İstasyonu Raporu");
+  assert.equal(historyText("assistant\nHazırım."), "Hazırım.");
+  assert.equal(historyText("<think>uzun düşünce"), "");
+});
+
+test("the model identity in a miner's proof becomes the SDK's identity; an incomplete one is refused", () => {
+  const h = (b) => b.repeat(64);
+  const wire = { requested_slug: "qwen/qwen3-14b", registry_model: "Qwen/Qwen3-14B", registry_version: "1", model_hash: h("a"), precision: 2, decode_policy_hash: `0x${h("b")}`, measured_root: h("c"), backend_model_name: "qwen3-14b" };
+  const id = identityFromWire(wire, hexToU8a);
+  assert.equal(id.requestedSlug, "qwen/qwen3-14b");
+  assert.equal(id.precision, 2);
+  assert.equal(id.modelHash.length, 32);
+  assert.equal(id.decodePolicyHash[0], 0xbb);
+  assert.equal(identityFromWire({ ...wire, measured_root: "00" }, hexToU8a), null);
+  assert.equal(identityFromWire({ ...wire, registry_model: "" }, hexToU8a), null);
+  assert.equal(identityFromWire({ ...wire, precision: 300 }, hexToU8a), null);
+  assert.equal(identityFromWire({ requested_slug: "qwen/qwen3-8b" }, hexToU8a), null);
+  assert.equal(identityFromWire(null, hexToU8a), null);
+});
+
+test("follow-up questions and the warm-up exist in both languages", () => {
+  assert.equal(FOLLOW_UPS.tr.length, FOLLOW_UPS.en.length);
+  assert.ok(FOLLOW_UPS.tr.length >= 10);
+  assert.ok(WARM_UP.tr.includes("hazırım") && WARM_UP.en.includes("ready"));
+  const t = makeT("tr");
+  assert.match(t("longOk", { n: 1, turns: 9, gn: "15000000", voucher: "0.300000", paid: "0.8000", channel: "0xab" }), /9 tur, işlenen hesaplama 15000000 G_n/);
+  assert.equal(reasonText(t, "slow_rate"), "kanal hızı düşük: iki tur bile en uzun oturum süresine sığmıyor");
+});
+
+test("a miner's minimum: the current 402 JSON, and the older per-turn sentence", () => {
+  const body = 'https://miner02.95-216-35-23.sslip.io/session/open → 402 {"error":"escrow_below_miner_minimum","minEscrowFlop":"1.5","actualEscrowFlop":"0.293984","recommendedEscrowFlop":"5.0","feeMultiplier":100,"whaleTier":false}';
+  assert.equal(parseMinimumEscrow(body), parseFlop("1.5"));
+  assert.equal(parseMinimumEscrow('{"minEscrowFlop": 2.25}'), parseFlop("2.25"));
+  assert.equal(parseMinimumEscrow("this miner serves sessions with an escrow of at least 0.9 FLOP per turn (0.9 FLOP for 1 turn(s))"), parseFlop("0.9"));
+  assert.equal(parseMinimumEscrow("miner stream ended"), null);
+});
+
+test("a miner minimum above the window's floor is paid, and buys a longer window: more turns for the same payment", () => {
+  const tariff = 41335978835n;
+  const base = { rate: 5438n, cap: 9000n, turnGn: 1000000n, tariff, maxBlocks: 3600n, maxWallBlocks: 6000n, turnBlocks: 300n, safetyBlocks: 40n };
+  const plain = planLongSession({ ...base, turns: 6, maxEscrow: parseFlop("2") });
+  assert.equal(plain.turns, 6);
+  assert.equal(plain.minBinding, false);
+  const withMin = planLongSession({ ...base, turns: 6, maxEscrow: parseFlop("2"), minEscrow: parseFlop("1.5") });
+  assert.equal(withMin.escrow, parseFlop("1.5"), "the minimum is what is paid");
+  assert.equal(withMin.minBinding, true);
+  // 1.5 FLOP pays a 6680-block floor; the 3600-block window holds (3600 − 340) × 5438 ÷ 1M = 17 turns.
+  assert.equal(withMin.turns, 17);
+  assert.ok(withMin.window <= 3600n);
+  assert.equal(planLongSession({ ...base, turns: 6, maxEscrow: parseFlop("2"), minEscrow: parseFlop("1.5"), maxTurns: 12 }).turns, 12);
+  // A faster miner fills the minimum's window with more turns.
+  const fast = planLongSession({ ...base, rate: 10000n, cap: 20000n, turns: 6, maxEscrow: parseFlop("2"), minEscrow: parseFlop("1.5") });
+  assert.equal(fast.turns, 32);
+  // A cap under the minimum rules the miner out, naming what it takes.
+  const under = planLongSession({ ...base, turns: 6, maxEscrow: parseFlop("0.7"), minEscrow: parseFlop("1.5") });
+  assert.equal(under.reason, "escrow");
+  assert.equal(under.need, parseFlop("1.5"));
+  // A minimum under the floor changes nothing.
+  assert.deepEqual(planLongSession({ ...base, turns: 6, maxEscrow: parseFlop("2"), minEscrow: parseFlop("0.01") }), plain);
 });

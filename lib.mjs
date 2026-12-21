@@ -55,7 +55,7 @@ export function parseArgs(argv) {
 export const KNOWN_OPTIONS = [
   "keystore", "budget", "per-session", "max-per-session", "sessions", "model", "prompt", "max-tokens", "claim",
   "allow-unproven", "no-wait", "no-github", "send", "wait", "yes", "lang", "rpc", "limit", "pause", "help", "version", "all", "retry-minutes",
-  "ignore-fees", "max-fee-multiplier", "input-tokens", "ignore-busy",
+  "ignore-fees", "max-fee-multiplier", "input-tokens", "ignore-busy", "turns",
 ];
 
 /** True when version `a` (x.y.z) is newer than `b`. */
@@ -189,9 +189,12 @@ export function exclusionReason(c, options = {}) {
  */
 export function parseMinimumEscrow(text) {
   const s = String(text ?? "");
+  // Current workers answer 402 {"error":"escrow_below_miner_minimum","minEscrowFlop":"1.5",...}: a channel's minimum,
+  // raised with the network fee multiplier (1.5 FLOP at 100x on 20 December).
+  const json = /"minEscrowFlop"\s*:\s*"?(\d+(?:\.\d{1,18})?)"?/.exec(s);
   const total = /\((\d+(?:\.\d{1,18})?) FLOP for 1 turn/.exec(s);
   const perTurn = /escrow of at least (\d+(?:\.\d{1,18})?) FLOP/.exec(s);
-  const m = total ?? perTurn;
+  const m = json ?? total ?? perTurn;
   return m === null ? null : parseFlop(m[1]);
 }
 
@@ -270,7 +273,7 @@ export function promptFor(model, prompt) {
 
 /** Reply text for display: reasoning blocks removed, whitespace collapsed. */
 export function cleanReply(text) {
-  let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, " ");
+  let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, " ").replace(/^\s*<\/think>/, "");
   const open = s.indexOf("<think>");
   if (open !== -1) s = s.slice(0, open);
   // Some miners leak the chat template's role line ("assistant" on its own line, or "Assistant:") before the answer.
@@ -352,6 +355,180 @@ export function dataPrompt(lang, tokens, seed) {
   return `${DATA_QUESTION[lang] ?? DATA_QUESTION.tr}\n\n${header}\n${rows.join("\n")}`;
 }
 
+// ---------- multi-turn sessions (--turns) ----------
+
+/** Asked after every multi-turn question: a short reply keeps a turn fast (the table, read in seconds, is the compute). */
+export const LONG_BRIEF = {
+  tr: "Yanıtını kısa tut: en fazla ~120 kelime.",
+  en: "Keep your answer short: at most ~120 words.",
+};
+
+/** The first, small turn of a multi-turn session: it buys the channel and shows the miner answers. */
+export const WARM_UP = {
+  tr: "Merhaba! Birazdan sana bir hava istasyonunun günlük ölçüm tablosunu göndereceğim ve tablo hakkında art arda birkaç soru soracağım. Hazırsan yalnızca \"hazırım\" yaz.",
+  en: "Hi! In a moment I will send you a weather station's daily readings and ask several questions about them in a row. If you are ready, just reply \"ready\".",
+};
+
+/** Questions about the same table, one per turn after the table's own (they repeat in this order). */
+export const FOLLOW_UPS = {
+  tr: [
+    "Tablodan aylık bir özet tablo çıkar: her ay için ortalama, en yüksek ve en düşük sıcaklık, toplam yağış ve ortalama nem.",
+    "Yağışlı günlerle kuru günleri karşılaştır: basınç, nem ve rüzgâr bu iki grupta nasıl farklılaşıyor? Sayılarla açıkla.",
+    "Tablodaki aykırı değerleri ve olası ölçüm hatalarını bul; her biri için tarihi, değeri ve neden şüpheli olduğunu yaz.",
+    "En uzun yağışlı ve en uzun kuru dönemleri bul; başlangıç ve bitiş tarihleriyle ve o dönemlerin ortalama değerleriyle anlat.",
+    "Ardışık iki gün arasındaki en büyük sıcaklık ve basınç değişimlerini bul ve bunların hava olaylarıyla ilişkisini yorumla.",
+    "Sıcaklık ile nem, basınç ile yağış ve rüzgâr ile yağış arasındaki ilişkileri yorumla; güçlü ve zayıf ilişkileri örnek günlerle göster.",
+    "Mevsimlere göre (kış, ilkbahar, yaz, sonbahar) ortalama değerleri karşılaştır ve her mevsimin belirgin özelliklerini anlat.",
+    "Haftalık ortalamaları hesapla; en sıcak, en soğuk, en yağışlı ve en rüzgârlı haftaları tarihleriyle yaz.",
+    "Bu verilere göre bölgenin iklimini tanımla: hangi iklim tipine benziyor ve neden? Tarım ve günlük yaşam için ne anlama gelir?",
+    "Son 30 günün eğilimine bakarak sonraki bir hafta için gerekçeli bir hava tahmini yap.",
+    "Tablodan çıkardığın en ilginç beş bulguyu sırala ve her birini verilerle destekle.",
+    "Bu analizi bir meteoroloji raporu gibi özetle: önemli sayılar, eğilimler ve öneriler.",
+    "Sıcaklığın 7 günlük hareketli ortalamasını yorumla: en hızlı ısınma ve soğuma dönemleri hangileri?",
+    "Basıncın ani düştüğü günleri bul ve ertesi günlerde yağış ve rüzgârın nasıl değiştiğini göster.",
+    "Her ay için en sıcak ve en soğuk günü tarihleriyle listele ve aradaki farkı yorumla.",
+    "Nem oranı %85'in üstünde olan günleri incele: bu günlerin yüzde kaçı yağışlı, ortak özellikleri neler?",
+    "Rüzgâr hızının en yüksek olduğu on günü sırala ve o günlerde basınç ve yağış nasıldı, açıkla.",
+    "Tabloyu iki yarıya böl ve iki dönemi sıcaklık, yağış ve nem açısından karşılaştır.",
+    "Bir tarım danışmanı gibi yaz: bu verilere göre ekim, sulama ve hasat için en uygun dönemler hangileri?",
+    "Bu verilerden çıkardığın sonuçların ne kadar güvenilir olduğunu tartış: veri eksikleri, sınırlar ve olası hatalar.",
+  ],
+  en: [
+    "Build a monthly summary table from the readings: for each month the average, highest and lowest temperature, total rain and average humidity.",
+    "Compare rainy days with dry days: how do pressure, humidity and wind differ between the two groups? Explain with numbers.",
+    "Find the outliers and likely measurement errors in the table; for each give the date, the value and why it looks wrong.",
+    "Find the longest rainy and the longest dry spells; give their start and end dates and their average readings.",
+    "Find the largest day-to-day changes in temperature and pressure and explain how they relate to weather events.",
+    "Discuss the relationships between temperature and humidity, pressure and rain, and wind and rain; show strong and weak ones with example days.",
+    "Compare the averages by season (winter, spring, summer, autumn) and describe what marks each season.",
+    "Compute weekly averages; name the warmest, coldest, wettest and windiest weeks with their dates.",
+    "Describe the local climate from these readings: which climate type does it resemble and why? What does it mean for farming and daily life?",
+    "From the trend of the last 30 days, make a reasoned forecast for the following week.",
+    "List the five most interesting findings from the table and back each with the data.",
+    "Summarise this analysis like a weather service report: key numbers, trends and recommendations.",
+    "Discuss the 7-day moving average of temperature: which were the fastest warming and cooling periods?",
+    "Find the days when pressure fell sharply and show how rain and wind changed on the days after.",
+    "For each month list the warmest and coldest day with dates and comment on the spread.",
+    "Look at the days with humidity above 85%: what share of them were rainy, and what do they have in common?",
+    "Rank the ten windiest days and explain what pressure and rain were like on those days.",
+    "Split the table into two halves and compare the two periods for temperature, rain and humidity.",
+    "Write as a farming adviser: from these readings, which periods suit sowing, irrigation and harvest best?",
+    "Discuss how reliable your conclusions from these readings are: gaps, limits and possible errors.",
+  ],
+};
+
+const ceilDivBig = (a, b) => (a + b - 1n) / b;
+
+/**
+ * A multi-turn session's size, before its channel is bought. A bare open costs the miner's reservation rate × window
+ * × tariff whatever is used; the channel settles at most min(rate, cap) × window G_n, and only as fast as the window
+ * passes (min(rate, cap) × elapsed blocks), so the turns are spaced out. The window holds `turns` turns of about
+ * `turnGn` each, then one turn timeout and a margin (the SDK starts no turn in a window's last turn timeout), within
+ * maxBlocks (the runtime's longest bare window), maxWallBlocks (the longest session we run) and what maxEscrow pays.
+ * { window, turns, escrow, targetGn, allowRate } or { reason: "escrow" | "slow_rate" | "no_rate", need }.
+ */
+export function planLongSession({
+  rate, cap = null, turnGn, turns, tariff, maxBlocks, maxWallBlocks, turnBlocks, safetyBlocks = 40n, maxEscrow, minEscrow = 0n, minTurns = 2, maxTurns = 40,
+}) {
+  const allowRate = cap !== null && cap < rate ? cap : rate;
+  if (rate <= 0n || allowRate <= 0n || tariff <= 0n || turnGn <= 0n) return { reason: "no_rate", need: 0n };
+  const tail = turnBlocks + safetyBlocks;
+  const blocksFor = (n) => ceilDivBig(BigInt(n) * turnGn, allowRate) + tail;
+  const floorOf = (blocks) => rate * blocks * tariff;
+  const costFor = (blocks) => maxBig(floorOf(blocks), minEscrow);
+  const fitIn = (blocks) => (blocks > tail ? Number(((blocks - tail) * allowRate) / turnGn) : 0);
+  const byTime = minBig(maxBlocks, maxWallBlocks);
+  // The miner's minimum is paid whatever the window, so only a payment limit below it rules the miner out.
+  const limit = maxEscrow < minEscrow ? 0n : minBig(byTime, maxEscrow / (rate * tariff));
+  let n = Math.min(turns, fitIn(limit));
+  if (n < minTurns) {
+    const blocks = blocksFor(minTurns);
+    return { reason: blocks > byTime ? "slow_rate" : "escrow", need: costFor(blocks) };
+  }
+  let window = blocksFor(n);
+  // A minimum above this window's floor buys a longer window anyway: more turns for the same payment.
+  const minBinding = minEscrow > floorOf(window);
+  if (minBinding) {
+    const paidFor = minBig(byTime, minEscrow / (rate * tariff));
+    const more = Math.min(maxTurns, fitIn(paidFor));
+    if (more > n) {
+      n = more;
+      window = blocksFor(n);
+    }
+  }
+  return { window, turns: n, escrow: costFor(window), targetGn: BigInt(n) * turnGn, allowRate, minBinding: minEscrow > floorOf(window) };
+}
+
+/**
+ * Attention work per context step (4·d_attn·n_layer, in G_n per million steps) of the models the network serves;
+ * the per-token part is the catalog's price (≈ 2·P_active / 10⁹). Other models: price / 20000.
+ */
+const ATTENTION_PER_MILLION = [
+  [/qwen3-coder-30b/i, 786n], [/qwen3-32b/i, 2097n], [/qwen3-14b/i, 819n], [/qwen3-8b/i, 590n], [/qwen3-4b/i, 590n], [/qwen3-1\.7b/i, 229n],
+  [/qwen2\.5-32b/i, 1311n], [/qwen2\.5-14b/i, 983n], [/qwen2\.5-7b/i, 401n],
+];
+
+/** Attention G_n per million context steps for `model` (see ATTENTION_PER_MILLION). */
+export function attentionPerMillion(model, gnPerToken) {
+  for (const [pattern, value] of ATTENTION_PER_MILLION) if (pattern.test(String(model))) return value;
+  return (BigInt(gnPerToken) * 1000000n) / 20000n;
+}
+
+/**
+ * One turn's G_n as the miner meters it (flop_meter: 2·P_active per token, plus attention over the context):
+ * gnPerToken × (prompt + completion) + attention × (prompt²/2 + completion × prompt + completion²/2).
+ */
+export function turnGnEstimate({ gnPerToken, attention, promptTokens, completionTokens }) {
+  const p = BigInt(promptTokens);
+  const c = BigInt(completionTokens);
+  const steps = (p * (p + 1n)) / 2n + c * p + (c * (c + 1n)) / 2n;
+  return BigInt(gnPerToken) * (p + c) + ceilDivBig(BigInt(attention) * steps, 1000000n);
+}
+
+/**
+ * The messages of the next turn: the table turn and its answer, then as many of the latest question–answer pairs
+ * as fit in `budgetTokens` (the oldest go first), then the new question. `tokensOf(text)` estimates a text's tokens.
+ */
+export function turnMessages({ table, pairs, question, budgetTokens, tokensOf }) {
+  const head = [{ role: "user", content: table.question }];
+  if (typeof table.answer === "string") head.push({ role: "assistant", content: table.answer });
+  const tail = { role: "user", content: question };
+  let used = head.reduce((n, m) => n + tokensOf(m.content), 0) + tokensOf(question);
+  const kept = [];
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const cost = tokensOf(pairs[i].question) + tokensOf(pairs[i].answer);
+    if (used + cost > budgetTokens) break;
+    used += cost;
+    kept.unshift(pairs[i]);
+  }
+  const middle = kept.flatMap((p) => [{ role: "user", content: p.question }, { role: "assistant", content: p.answer }]);
+  return { messages: [...head, ...middle, tail], tokens: used, dropped: pairs.length - kept.length };
+}
+
+/** A model's reply as conversation history: reasoning blocks and a leaked role line removed, the text kept as written. */
+export function historyText(text) {
+  let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^\s*<\/think>/, "");
+  const open = s.indexOf("<think>");
+  if (open !== -1) s = s.slice(0, open);
+  return s.replace(/^\s*(?:<\|im_start\|>)?assistant\s*(?::|\r?\n)\s*/i, "").trim();
+}
+
+/** The model identity a miner's signed info proof names (model_identity), as the SDK takes it; null if incomplete. */
+export function identityFromWire(wire, hexToBytes) {
+  if (!wire || typeof wire !== "object") return null;
+  const hash = (v) => (typeof v === "string" && /^(?:0x)?[0-9a-fA-F]{64}$/.test(v) ? hexToBytes(v.startsWith("0x") ? v : `0x${v}`) : null);
+  const strings = [wire.requested_slug, wire.registry_model, wire.registry_version, wire.backend_model_name];
+  const modelHash = hash(wire.model_hash);
+  const decodePolicyHash = hash(wire.decode_policy_hash);
+  const measuredRoot = hash(wire.measured_root);
+  if (!modelHash || !decodePolicyHash || !measuredRoot || !strings.every((s) => typeof s === "string") || strings.slice(0, 3).includes("")
+    || !Number.isInteger(wire.precision) || wire.precision < 0 || wire.precision > 255) return null;
+  return {
+    requestedSlug: wire.requested_slug, registryModel: wire.registry_model, registryVersion: wire.registry_version,
+    modelHash, precision: wire.precision, decodePolicyHash, measuredRoot, backendModelName: wire.backend_model_name,
+  };
+}
+
 const MESSAGES = {
   tr: {
     usage: `Kriptolia FLOP Agent {version}: FLOP Testnet'te kendi cüzdanınla doğrulanmış inference satın alır.
@@ -373,7 +550,8 @@ Seçenekler:
   --model <slug>            yalnız bu modeli sunan miner'lar (ör. qwen/qwen3-8b)
   --input-tokens <n>        spend: her oturumda gönderilen ölçüm tablosunun yaklaşık uzunluğu (token); hesaplamanın, yani voucher'ın çoğu buradan gelir (varsayılan 16000, en çok 30000; 0 = tablo yok)
   --prompt "<metin>"        spend: kendi sorun (tablo gönderilmez)
-  --max-tokens <n>          spend: yanıt uzunluğu (varsayılan 1024)
+  --max-tokens <n>          spend: yanıt uzunluğu (varsayılan 1024; --turns ile 256)
+  --turns <n>               spend: çok turlu oturum: tek kanalda tablo ve ardından n soru-cevap, sonra kanal kapatılıp ödetilir (2–40; ağ yoğunken 5 öneriyoruz). Aynı ödemeyle çok daha fazla hesaplama, yani voucher; oturum ödemesi --max-per-session ile sınırlı, bir oturum en çok ~2 saat sürer
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
@@ -427,11 +605,46 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     sessionPosted: "[{n}] Yanıt doğrulandı; ödeme itiraz süresinde (blok {until}). Sonra: recover --wait",
     reply: "     Yanıt: {reply}",
     sessionFail: "[{n}] Oturum olmadı: {error}",
+    planLong: "Plan: çok turlu oturumlar (her biri yaklaşık {turns} tur, en çok {hours} saat), oturum başı en çok {max} FLOP, miner'lara toplam en çok {budget} FLOP, en çok {sessions} oturum (ücretler ayrı). Başlansın mı? (e/h) ",
+    longStart: "[{n}] {host} · {model} · çok turlu: {turns} tur planlandı · pencere {blocks} blok (~{min} dk) · ödeme {escrow} FLOP · hedef ~{gn} G_n (voucher ≈ {voucher})",
+    longOpening: "     Kanal açılıyor; ilk kısa soru gönderiliyor...",
+    longOpened: "     Kanal açık ({channel}). Miner yanıt verdi: {reply}",
+    longWait: "     {k}. tur için ~{min} dk bekleniyor: kanal hesaplama hakkını zamanla açıyor (blok {block} / {until}). Bu pencere açık kalsın.",
+    longSend: "     {k}. tur gönderiliyor (~{tokens} token)...",
+    longTurn: "     {k}. tur ✓ {gn} G_n · toplam {total} G_n · voucher ≈ {voucher} · {sec} sn",
+    longAnswer: "        Yanıt: {reply}",
+    longEndWindow: "     Kanal penceresinin sonu yaklaştı; yeni tur yok.",
+    longEndAllowance: "     Kanalın hesaplama hakkı doldu; yeni tur yok.",
+    longEndTurns: "     Planlanan turlar tamam; yapılan iş kaybolmasın diye kanal şimdi kapatılıp ödetiliyor.",
+    longEndStop: "     Durdurma istendi; yeni tur yok.",
+    longEndSlow: "     Miner yavaşladı (son tur {sec} sn); yapılan iş kaybolmasın diye kanal şimdi kapatılıyor. Yoğun miner turu kendi süre sınırında kesebiliyor, kesilen tur bütün oturumun ödemesini götürüyor.",
+    longEndClosed: "     Kanal artık açık değil; yeni tur yok.",
+    longSettleWait: "     Kapatmadan önce ~{min} dk bekleniyor: kanal işlenen hesaplamayı ancak süresi geldikçe öder.",
+    longClosing: "     Kanal kapatılıyor; miner'ın ödemeyi kesinleştirmesi birkaç dakika sürebilir...",
+    longOk: "[{n}] Tamam ✓ çok turlu oturum kapandı: {turns} tur, işlenen hesaplama {gn} G_n, voucher ≈ {voucher}; miner'a {paid} FLOP. Kanal {channel}",
+    longOrphaned: "[{n}] Kanal kapanışı doğrulanamadı ({note}). {turns} tur, {gn} G_n işlendi; miner öderse sayılır, ödemezse kilitli tutar pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
+    longTurnFail: "     {k}. tur olmadı: {error}",
+    longUnserved: "[{n}] Miner kanalda hizmet vermedi; ödeme kanalda kilitli ve pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
+    longBelowMinimum: "[{n}] Miner bu ödemeyle hizmet vermiyor: kanal başına en az {min} FLOP istiyor (bu kanal {paid} FLOP; miner'lar asgariyi ağ ücretiyle yükseltiyor). Ödeme kanalda kilitli, pencere bitince (~{left} dk) iade edilebilir.",
+    minLearnedServer: "     Aynı sunucudaki {n} miner için de bu asgari tutar hatırlanacak.",
+    longOpenFail: "     Kanal açıldı ama miner hizmet vermedi: {error}",
+    longShrink: "     Miner turu reddetti; geçmiş kısaltılıp bir kez daha deneniyor.",
+    longStopping: "Durduruluyor: süren tur bitince kanal kapatılacak (birkaç dakika sürebilir). Hemen çıkmak için tekrar Ctrl+C (kanal sonra recover ile iade alınır).",
+    longFrozen: "Önceki bir kanal açma işleminin sonucu henüz kesinleşmedi; yeni kanal açılmadı. Birkaç dakika sonra tekrar deneyin.",
+    longNoOpen: "     Kanal açılmadı ({error}); ödeme yapılmadı, sıradaki miner deneniyor.",
+    longOpenUnconfirmed: "     Kanal açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında doğrulanamadı ({error}); miner'a soru gönderilmedi.",
+    longUnconfirmed: "[{n}] Kanal açılışı doğrulanamadı; miner'ın suçu değil, ağ yavaş. Kanal açıldıysa ödeme kilitli kalır ve pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
+    unsignedSpend: "     Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride olduğu için FLOP'un SDK'sı işlemi imzalamadı ({error}). Hiçbir şey gönderilmedi, ücret ödenmedi; {sec} sn sonra yeniden denenecek.",
+    unsignedStop: "Bağlanılan RPC ucunun zincir görünümü üst üste {n} kez geride kaldı; hiçbir şey ödenmedi. Birkaç dakika sonra yeniden çalıştır; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
+    longOpenFailedTx: "     Kanal açılamadı ({error}); ödeme yapılmadı ama açma işleminin ücreti ödendi. Sıradaki miner deneniyor.",
+    longNeedsTable: "--turns ölçüm tablosuyla çalışır; --prompt ya da --input-tokens 0 ile birlikte kullanılamaz.",
+    badTurns: "--turns için 2 ile {max} arasında bir tam sayı yazın (yazılan: {value}).",
     sdkRecovery: "     SDK kurtarma: {code} ({outcome})",
     openUnknown: "     Ağ kanal açılışını zamanında kesinleştirmedi; kanal yine de açılmış olabilir. Araç izleyip süresi dolunca iade edecek.",
     minLearned: "     Bu miner oturum başına en az {min} FLOP istiyor; araç bunu 24 saat hatırlayacak.",
     paymentPending: "     Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı. Kanal izleniyor: miner öderse sayılır, ödemezse süre sonunda iade edilir.",
     paymentLanded: "     Miner ödemeyi zincire yazdı ✓ (miner'a {paid} FLOP). Oturum tamam sayıldı.",
+    computeLanded: "     İşlenen hesaplama: {gn} G_n, voucher ≈ {voucher} (FLOPScan kaydından).",
     cheapestHint: "Oturum sınırının ({cap} FLOP) altında uygun miner yok. En uygunu {host}: {need} FLOP. Bunu denemek için: --max-per-session {need}",
     channelSaved: "     Kanal kayıtta: {channel}",
     waitRefund: "     İade için bekleniyor: blok {block} / {until} (~{min} dk). Kapatmayın; kapatırsanız sonra recover çalıştırın.",
@@ -468,6 +681,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     faucetUnknownRetry: "     Faucet'in cevabı belirsiz ({detail}); aynı talep {sec} sn sonra yeniden gönderilecek (iki kez ödenmez)...",
     claimUnreachable: "Faucet'e ulaşılamadı ({detail}); talep gitmedi, hiçbir şey ödenmedi. İnternet bağlantını kontrol et ve claim'i yeniden çalıştır.",
     keepAwake: "     Mac bu deneme bitene kadar uykuya geçmeyecek; kapağı kapatma.",
+    keepAwakeLong: "Mac çok turlu oturumlar bitene kadar uykuya geçmeyecek; kapağı kapatma.",
     spendNotFinal: "Dikkat: {n} oturumun ödemesi henüz kesinleşmedi (itiraz süresi sürüyor). Faucet'in 10 FLOP'u kesinleşmiş ödeme ister; süre dolunca bir sonraki claim ya da spend bunu kendisi kesinleştirir (hemen beklemek için: recover --wait).",
     needFinalSpend: "Faucet hibe vermedi: son hibeden sonra bağımsız miner'lara en az 0,425 FLOP kesinleşmiş ödeme görünmüyor. Önce spend ile bir oturum tamamla (yarım kalan varsa recover --wait), birkaç dakika sonra claim'i yeniden çalıştır.",
     walletCap: "Bu cüzdan faucet'in 24 saatlik hibe sınırına ulaştı. Bir sonraki talep: {at} (bilgisayarının saatiyle).",
@@ -477,6 +691,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     rpcUnreachable: "FLOP ağına bağlanılamadı ({rpc}): ağ şu an çok yavaş ya da yanıt vermiyor. Birkaç dakika sonra tekrar dene.",
     rpcWait: "     FLOP ağıyla bağlantı koptu; yeniden bağlanması bekleniyor (en çok {min} dk)...",
     connectRetry: "     Ağa bağlanılamadı; {sec} sn sonra tekrar denenecek (en çok ~{min} dk)...",
+    rpcTryBackup: "     {from} yanıt vermedi; yedek uç deneniyor: {to}",
+    rpcBackup: "     Yedek RPC ucuna bağlanıldı: {rpc} (FLOP testnet olduğu doğrulandı; işlemler bu bilgisayarda imzalanır, uç yalnızca iletir)",
+    rpcWrongChain: "     {rpc} başka bir zincir sunuyor; bu çalıştırmada kullanılmayacak.",
     rpcNoise: "     (FLOP ağıyla bağlantı koptu; araç kendisi yeniden bağlanıyor)",
     faucetEmptyRetry: "     Faucet'in kasası boş (FLOP operatörü dolduracak); aynı talep {min} dk sonra yeniden gönderilecek, iki kez ödenmez (yaklaşık {left} dk daha denenecek)...",
     faucetEmpty: "Faucet'in kasası şu an boş; FLOP operatörü doldurunca yeniden hibe veriyor (bu günlük sınır değil). Aynı talep saklandı. Beklerken otomatik denemek için: claim --retry-minutes 720 (iki kez ödenmez).",
@@ -486,6 +703,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     ipCapLater: "Bu internet bağlantısı (IP) 24 saatte 3 hibe sınırına ulaştı (aynı bağlantıdaki tüm cüzdanlar sayılır). Birkaç saat sonra claim'i çalıştır ya da --retry-minutes ile bekleyerek dene. Aynı talep saklandı.",
     minerCooledDown: "     {host} kanalı onaylamadı; 6 saat boyunca seçilmeyecek.",
     minerCooledDownSlow: "     {host} kanalı geç onayladı ya da hazır değildi; 6 saat boyunca seçilmeyecek.",
+    minerCooledDownUnserved: "     {host} açılan kanalda hizmet vermedi; 6 saat boyunca seçilmeyecek.",
+    minerCooledDownCut: "     {host} turu yarıda kesti; 6 saat boyunca seçilmeyecek.",
+    minerCooledDownSlowTurn: "     {host} çok yavaş; sonraki oturumlar başka miner'a gitsin diye 6 saat seçilmeyecek.",
     minersCooling: "Son 6 saatte kanal onaylamayan miner'lar ve aynı sunucudakiler: {n} miner atlanıyor.",
     promptData: "{question} (+ ~{tokens} token'lık ölçüm tablosu)",
     capacityGone: "     {host} kanal açılmadan doldu (zincirde boş kapasitesi kalmadı); hiçbir şey ödenmeden sıradaki miner'a geçiliyor.",
@@ -544,6 +764,8 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     action_finalize: "ödeme kesinleştirilebilir (finalize)",
     action_done: "kapalı",
     action_unknown: "bilinmeyen durum, elle bakılmalı",
+    action_uneconomic: "iade ücreti kanaldaki tutardan fazla; ücret düşünce gönderilir",
+    refundUneconomic: "     İade ücreti şu an (~{fee} FLOP) kanaldaki tutardan ({amount} FLOP) fazla; iade gönderilmedi. Para kanalda bekler, ücret düşünce recover --send ile alınır.",
     state_Open: "açık",
     state_PendingAck: "miner onayı bekleniyor",
     state_Settling: "ödeme işleniyor",
@@ -572,6 +794,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     reason_too_many_reservations: "çok fazla açık rezervasyon",
     reason_no_capacity: "kapasite yetersiz",
     reason_escrow_above_cap: "en az {detail} FLOP gerekiyor (oturum sınırının üstünde)",
+    reason_slow_rate: "kanal hızı düşük: iki tur bile en uzun oturum süresine sığmıyor",
+    reason_no_rate: "kapasite oranı okunamadı",
+    reason_no_identity: "kanıtında model kimliği ya da oturum anahtarı eksik",
     reason_over_budget: "kalan bütçeyi aşıyor ({detail} FLOP)",
     reason_low_balance: "bakiye yetmiyor ({detail} FLOP)",
     reason_no_recent_paid: "son 2 saatte hiç ödeme almamış",
@@ -596,7 +821,8 @@ Options:
   --model <slug>            only miners serving this model (e.g. qwen/qwen3-8b)
   --input-tokens <n>        spend: rough length of the readings table sent in every session (tokens); most of the compute, so most of the vouchers, comes from it (default 16000, at most 30000; 0 = no table)
   --prompt "<text>"         spend: your own prompt (no table is sent)
-  --max-tokens <n>          spend: reply length (default 1024)
+  --max-tokens <n>          spend: reply length (default 1024; 256 with --turns)
+  --turns <n>               spend: multi-turn sessions: one channel, the table and then n questions and answers, then the channel is closed and paid (2–40; 5 while the network is busy). Far more compute, so vouchers, for the same payment; a session pays at most --max-per-session and takes at most about 2 hours
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
@@ -650,11 +876,46 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     sessionPosted: "[{n}] Reply verified; payment is in its challenge window (block {until}). Then: recover --wait",
     reply: "     Reply: {reply}",
     sessionFail: "[{n}] Session failed: {error}",
+    planLong: "Plan: multi-turn sessions (about {turns} turns each, at most {hours} hours), at most {max} FLOP per session, at most {budget} FLOP to miners in total, at most {sessions} sessions (fees extra). Start? (y/n) ",
+    longStart: "[{n}] {host} · {model} · multi-turn: {turns} turns planned · window {blocks} blocks (~{min} min) · paying {escrow} FLOP · target ~{gn} G_n (vouchers ≈ {voucher})",
+    longOpening: "     Opening the channel; sending a short first question...",
+    longOpened: "     Channel open ({channel}). The miner answered: {reply}",
+    longWait: "     Waiting ~{min} min for turn {k}: the channel opens its compute allowance over time (block {block} / {until}). Keep this window open.",
+    longSend: "     Sending turn {k} (~{tokens} tokens)...",
+    longTurn: "     Turn {k} ✓ {gn} G_n · total {total} G_n · vouchers ≈ {voucher} · {sec} s",
+    longAnswer: "        Reply: {reply}",
+    longEndWindow: "     The channel's window is nearly over; no new turn.",
+    longEndAllowance: "     The channel's compute allowance is used up; no new turn.",
+    longEndTurns: "     The planned turns are done; closing the channel now so the work done is paid.",
+    longEndStop: "     Stop requested; no new turn.",
+    longEndSlow: "     The miner slowed down (last turn {sec} s); closing the channel now so the work done is paid. A busy miner can cut a turn at its own time limit, and a cut turn takes the whole session's payment with it.",
+    longEndClosed: "     The channel is no longer open; no new turn.",
+    longSettleWait: "     Waiting ~{min} min before closing: the channel pays for processed compute only as its time comes.",
+    longClosing: "     Closing the channel; the miner's settlement can take a few minutes...",
+    longOk: "[{n}] Done ✓ multi-turn session closed: {turns} turns, compute processed {gn} G_n, vouchers ≈ {voucher}; {paid} FLOP to the miner. Channel {channel}",
+    longOrphaned: "[{n}] The channel's close could not be confirmed ({note}). {turns} turns, {gn} G_n processed; if the miner settles it counts, otherwise the locked amount is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
+    longTurnFail: "     Turn {k} failed: {error}",
+    longUnserved: "[{n}] The miner did not serve the channel; the payment is locked in it and is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
+    longBelowMinimum: "[{n}] The miner does not serve this payment: it asks at least {min} FLOP per channel (this channel holds {paid} FLOP; miners raise their minimum with the network fee). The payment is locked in the channel and can be refunded when the window ends (~{left} min).",
+    minLearnedServer: "     The same minimum is kept for the {n} other miner(s) on the same server.",
+    longOpenFail: "     The channel opened but the miner did not serve it: {error}",
+    longShrink: "     The miner refused the turn; shortening the history and trying once more.",
+    longStopping: "Stopping: the channel is closed once the running turn ends (a few minutes). Press Ctrl+C again to quit at once (then recover refunds the channel).",
+    longFrozen: "An earlier channel open is not final yet; no new channel was opened. Try again in a few minutes.",
+    longNoOpen: "     No channel was opened ({error}); nothing was paid, trying the next miner.",
+    longOpenUnconfirmed: "     The open transaction was sent, but the network finalizes blocks late, so its outcome was not confirmed in time ({error}); the miner was asked nothing.",
+    longUnconfirmed: "[{n}] The channel open could not be confirmed; not the miner's fault, the network is slow. If the channel opened, the payment stays locked and is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
+    unsignedSpend: "     No channel was opened: the RPC endpoint's view of the chain is behind right now, so FLOP's SDK did not sign ({error}). Nothing was sent and no fee was paid; trying again in {sec} s.",
+    unsignedStop: "The RPC endpoint's view of the chain was behind {n} times in a row; nothing was paid. Run again in a few minutes; if it keeps happening, add --rpc {rpc} to the end of the command to use another endpoint.",
+    longOpenFailedTx: "     The channel could not open ({error}); nothing was escrowed, but the open transaction's fee was paid. Trying the next miner.",
+    longNeedsTable: "--turns works with the readings table; it cannot be combined with --prompt or --input-tokens 0.",
+    badTurns: "--turns takes a whole number from 2 to {max} (got: {value}).",
     sdkRecovery: "     SDK recovery: {code} ({outcome})",
     openUnknown: "     The network did not finalize the channel open in time; the channel may still have opened. The tool watches it and refunds it when it expires.",
     minLearned: "     This miner asks at least {min} FLOP per session; the tool remembers that for 24 hours.",
     paymentPending: "     The miner replied, but its payment on chain could not be confirmed. Watching the channel: if the miner settles it counts, otherwise it is refunded when it expires.",
     paymentLanded: "     The miner settled the payment on chain ✓ ({paid} FLOP to the miner). Counted as done.",
+    computeLanded: "     Compute processed: {gn} G_n, vouchers ≈ {voucher} (from FLOPScan's record).",
     cheapestHint: "No suitable miner under the per-session cap ({cap} FLOP). The cheapest is {host}: {need} FLOP. To try it: --max-per-session {need}",
     channelSaved: "     Channel journaled: {channel}",
     waitRefund: "     Waiting to refund: block {block} / {until} (~{min} min). Keep this open; if you close it, run recover later.",
@@ -691,6 +952,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     faucetUnknownRetry: "     The faucet's answer is unclear ({detail}); sending the same request again in {sec} s (it is never paid twice)...",
     claimUnreachable: "Could not reach the faucet ({detail}); the claim was not sent and nothing was paid. Check your internet connection and run claim again.",
     keepAwake: "     The Mac will not sleep until this finishes; keep the lid open.",
+    keepAwakeLong: "The Mac will not sleep until the multi-turn sessions are over; keep the lid open.",
     spendNotFinal: "Note: {n} session payment(s) are not final yet (the challenge window is still open). The faucet's 10 FLOP needs a settled payment; when the window ends, the next claim or spend finalizes it by itself (to wait now: recover --wait).",
     needFinalSpend: "No grant: the faucet sees less than 0.425 FLOP of settled payments to independent miners since your last grant. Finish a session with spend first (recover --wait for a half-done one), then run claim again in a few minutes.",
     walletCap: "This wallet has reached the faucet's 24-hour grant limit. Next claim: {at} (your computer's clock).",
@@ -700,6 +962,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     rpcUnreachable: "Could not connect to the FLOP network ({rpc}): it is very slow or not answering right now. Try again in a few minutes.",
     rpcWait: "     The connection to the FLOP network dropped; waiting for it to come back (up to {min} min)...",
     connectRetry: "     Could not connect; trying again in {sec} s (for up to ~{min} min)...",
+    rpcTryBackup: "     {from} did not answer; trying a backup endpoint: {to}",
+    rpcBackup: "     Connected through a backup RPC endpoint: {rpc} (checked to be the FLOP Testnet; transactions are signed on this computer, the endpoint only relays them)",
+    rpcWrongChain: "     {rpc} serves another chain; it is not used in this run.",
     rpcNoise: "     (The connection to the FLOP network dropped; the tool reconnects by itself)",
     faucetEmptyRetry: "     The faucet is out of funds (FLOP's operator refills it); sending the same request again in {min} min, it is never paid twice (about {left} more minutes)...",
     faucetEmpty: "The faucet is out of funds right now; it pays again once FLOP's operator refills it (this is not the daily limit). The same request is kept. To keep trying while you wait: claim --retry-minutes 720 (it is never paid twice).",
@@ -709,6 +974,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     ipCapLater: "This connection (IP) reached its limit of 3 grants per 24 hours (every wallet on the connection counts). Run claim again in a few hours, or wait with --retry-minutes. The same request is kept.",
     minerCooledDown: "     {host} did not acknowledge the channel; it is skipped for 6 hours.",
     minerCooledDownSlow: "     {host} acknowledged late or was not ready; it is skipped for 6 hours.",
+    minerCooledDownUnserved: "     {host} did not serve the channel opened for it; it is skipped for 6 hours.",
+    minerCooledDownCut: "     {host} cut a turn off; it is skipped for 6 hours.",
+    minerCooledDownSlowTurn: "     {host} is very slow; it is skipped for 6 hours so the next sessions go to another miner.",
     minersCooling: "Skipping {n} miner(s) that left a channel unacknowledged in the last 6 hours, or share a server with one.",
     promptData: "{question} (+ a table of ~{tokens} tokens)",
     capacityGone: "     {host} filled up before the open (no free capacity left on chain); moving to the next miner, nothing paid.",
@@ -767,6 +1035,8 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     action_finalize: "payment can be finalized (finalize)",
     action_done: "closed",
     action_unknown: "unknown state, check by hand",
+    action_uneconomic: "the refund fee is more than the channel holds; sent once fees fall",
+    refundUneconomic: "     The refund fee now (~{fee} FLOP) is more than the channel holds ({amount} FLOP); no refund was sent. The money waits in the channel; recover --send takes it back once fees fall.",
     state_Open: "open",
     state_PendingAck: "waiting for the miner's acknowledgement",
     state_Settling: "payment settling",
@@ -795,6 +1065,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     reason_too_many_reservations: "too many open reservations",
     reason_no_capacity: "not enough capacity",
     reason_escrow_above_cap: "needs at least {detail} FLOP (above the per-session cap)",
+    reason_slow_rate: "slow channel rate: not even two turns fit in the longest session",
+    reason_no_rate: "no capacity rate to read",
+    reason_no_identity: "its proof lacks the model identity or session key",
     reason_over_budget: "above the remaining budget ({detail} FLOP)",
     reason_low_balance: "balance too low ({detail} FLOP)",
     reason_no_recent_paid: "no paid session in the last 2 hours",
@@ -821,6 +1094,7 @@ const REASON_GROUPS = {
   over_budget: "budget", low_balance: "budget",
   no_recent_paid: "record", mostly_refunded: "record", overbooked: "busy", swamped: "busy",
   fully_reserved: "busy", too_many_reservations: "busy", no_capacity: "busy", no_cap: "busy", unavailable: "busy",
+  slow_rate: "busy", no_rate: "busy", no_identity: "not_ready",
   not_ready: "not_ready",
   timeout: "unreachable", unreachable: "unreachable", proof_http: "unreachable", proof_too_large: "unreachable", bad_proof: "unreachable",
   no_flopscan: "no_data",
