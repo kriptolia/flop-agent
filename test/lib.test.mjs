@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
-  planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, WARM_UP,
+  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, tidyReply, LONG_BRIEF, LONG_FIRST_BRIEF, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, claimFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
+  planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, valueTier, longSessionOutlook,
 } from "../lib.mjs";
+import { TASKS, taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "../tasks.mjs";
 import { hexToU8a } from "@polkadot/util";
 
 const A = "5FNcP6DJeVoxipbzDsv77sHPQQnB93JcRK4yWnA4857pnJhU";
@@ -201,6 +202,25 @@ test("prompt and reply helpers", () => {
   assert.equal(cleanReply("Assistant professors teach."), "Assistant professors teach.");
 });
 
+test("tidyReply takes a confused model's wrapping and repetitions off a reply, and nothing else", () => {
+  const kept = 'En çok müşteriler "ödeme" adımında sepeti bırakıyor.';
+  for (const noisy of [
+    `# Final Answer\n\n$$\n\\boxed{120}\n$$ Human\n\n${kept}`, `# Final Answer $$ \\boxed{120} $$ Human ${kept}`, `$$ \\boxed{120} $$ Assistant: ${kept}`,
+    `**Final Answer:** ${kept}`, `Assistant: Assistant: ${kept}`, `${kept} `.repeat(9), `${kept} Assistant`,
+  ]) assert.equal(tidyReply(noisy), kept, noisy);
+  for (const noise of ["$$ \\boxed{120} $$ Assistant: Assistant: Assistant: A", `$$\\boxed{120}$$ ${"Assistant: ".repeat(60)}`, "Assistant:"]) assert.equal(tidyReply(noise), "", noise);
+  assert.equal(tidyReply("Ortalama \\boxed{7} gün."), "Ortalama 7 gün.", "a boxed value inside a sentence is an answer");
+  assert.equal(tidyReply("evet evet evet evet evet evet"), "evet");
+  for (const fine of [
+    "12", "The final answer is 12.", "## Final Answer Özeti\nToplam 5", "Assistant professors teach.", "x = 5\n$$ y = 7 $$",
+    "| gün | adet |\n| --- | --- |\n| Pzt | 5 |\n| Sal | 5 |\n| Çar | 5 |\n| Per | 5 |\n| Cum | 5 |", "- S1: 8558,51 €\n- S2: 8558,51 €\n- S3: 7951,11 €",
+  ]) assert.equal(tidyReply(fine), fine);
+  assert.equal(historyText("<think>\n\n</think>\n\n$$ \\boxed{120} $$ Assistant: Assistant:"), "");
+  assert.equal(cleanReply("$$ \\boxed{120} $$ Assistant: Assistant:"), "$$ \\boxed{120} $$ Assistant: Assistant:", "nothing but noise is shown as it came");
+  // No number of words in the brief: the model took it for the answer.
+  for (const brief of [LONG_BRIEF, LONG_FIRST_BRIEF]) for (const lang of ["tr", "en"]) assert.doesNotMatch(brief[lang], /\d/);
+});
+
 test("messages: both languages, placeholders, reasons", () => {
   const tr = makeT("tr");
   const en = makeT("en");
@@ -232,7 +252,7 @@ test("nextClaimNonce signs nanoseconds above the floor; nonceFloorFrom reads the
   assert.equal(nonceFloorFrom("Faucet busy"), null);
 });
 
-test("chainCachingFetch answers repeated faucet /chain reads once per TTL; everything else passes through", async () => {
+test("claimFetch answers repeated faucet /chain reads once per TTL; everything else passes through", async () => {
   const calls = [];
   let clock = 0;
   let chainStatus = 503;
@@ -241,7 +261,8 @@ test("chainCachingFetch answers repeated faucet /chain reads once per TTL; every
     if (String(input).endsWith("/chain")) return new Response(JSON.stringify({ network: "testnet", genesisHash: "0x918a" }), { status: chainStatus });
     return new Response("{}", { status: 200 });
   };
-  const f = chainCachingFetch(inner, 60e3, () => clock);
+  const none = { get: () => undefined, set: () => assert.fail("no receipt"), forget: () => assert.fail("no receipt"), told: () => assert.fail("no receipt") };
+  const f = claimFetch(inner, none, { ttlMs: 60e3, now: () => clock });
   const chain = "https://faucet.flop.network/chain";
   assert.equal((await f(chain)).status, 503);
   chainStatus = 200;
@@ -251,11 +272,84 @@ test("chainCachingFetch answers repeated faucet /chain reads once per TTL; every
   await f("https://faucet.flop.network/v1/testnet/agent-claims", { method: "POST", body: "{}" });
   await f("https://faucet.flop.network/v1/testnet/agent-claims", { method: "POST", body: "{}" });
   await f("https://example.org/chain");
-  assert.equal(calls.filter((c) => c.startsWith("POST ")).length, 2, "claims always go out");
+  assert.equal(calls.filter((c) => c.startsWith("POST ")).length, 2, "claims without a receipt always go out");
   assert.equal(calls.filter((c) => c === "GET https://example.org/chain").length, 1, "other hosts pass through");
   clock += 61e3;
   await f(chain);
   assert.equal(calls.filter((c) => c === `GET ${chain}`).length, 3, "read again after the TTL");
+});
+
+test("claimFetch keeps a claim's receipt and asks with it; every other time the claim goes out again", async () => {
+  const url = "https://faucet.flop.network/v1/testnet/agent-claims";
+  const [r1, r2] = ["0x" + "1".repeat(32), "0x" + "2".repeat(32)];
+  const answers = [];
+  const sent = [];
+  const inner = async (input, init) => {
+    sent.push(`${init?.method ?? "GET"} ${new URL(input).pathname.replace("/v1/testnet/agent-claims", "") || "claim"}`);
+    const [status, body] = answers.shift();
+    return new Response(JSON.stringify(body), { status });
+  };
+  const kept = new Map();
+  const told = [];
+  const receipts = {
+    get: (n) => kept.get(n), set: (n, r) => kept.set(n, r), told: (status, body) => told.push(`${status} ${JSON.parse(body).reason ?? ""}`),
+    forget: (r) => { for (const [n, x] of kept) if (x === r) kept.delete(n); },
+  };
+  const f = claimFetch(inner, receipts);
+  const claim = (nonce, more = { async: true }) => f(url, { method: "POST", body: JSON.stringify({ address: "5x", nonce, signature: "0x", ...more }) });
+  const pending = (receipt) => [202, { success: false, status: "pending", receipt }];
+  const full = [503, { success: false, reason: "faucet_busy", queue: "busy" }];
+  // Not taken yet: every claim goes out.
+  answers.push(full, full);
+  assert.equal((await claim("7")).status, 503);
+  assert.equal((await claim("7")).status, 503);
+  // Taken: the receipt is kept, the answer stays readable, and the next claim is answered with the receipt.
+  answers.push(pending(r1));
+  assert.deepEqual(await (await claim("7")).json(), pending(r1)[1]);
+  assert.equal(kept.get("7"), r1);
+  const again = await claim("7");
+  assert.deepEqual([again.status, again.headers.get("retry-after"), await again.json()], [202, "1", pending(r1)[1]]);
+  assert.equal(sent.length, 3, "nothing was sent for it");
+  // Still not paid when the SDK asks once more: the claim itself goes out; "full" says nothing about it.
+  answers.push(full);
+  assert.equal((await claim("7")).status, 503);
+  assert.equal((await claim("7")).status, 202);
+  assert.equal(sent.length, 4);
+  answers.push(pending(r1));
+  await claim("7");
+  assert.equal(kept.get("7"), r1);
+  // Another claim (or one that does not ask for a receipt) is not answered with this one's.
+  answers.push(pending(r2), [200, { success: true }]);
+  await claim("8");
+  assert.equal(kept.get("8"), r2);
+  assert.equal((await claim("8", {})).status, 200);
+  // A receipt the faucet does not know is forgotten; other answers about it change nothing.
+  const status = (receipt) => f(`${url}/status`, { headers: { Authorization: `Bearer ${receipt}` } });
+  answers.push(pending(r2), [503, {}], [404, { success: false, reason: "receipt_unknown" }]);
+  assert.equal((await status(r2)).status, 202);
+  assert.equal((await status(r2)).status, 503);
+  assert.equal(kept.get("8"), r2);
+  assert.equal((await status(r2)).status, 404);
+  assert.deepEqual([kept.get("7"), kept.get("8")], [r1, undefined]);
+  assert.deepEqual(told, ["503 ", "404 receipt_unknown"]);
+  // An invalid receipt is not kept.
+  answers.push([202, { success: false, status: "pending", receipt: "0x12" }]);
+  await claim("9");
+  assert.equal(kept.get("9"), undefined);
+});
+
+test("claimFetch gives a single silent request up, and still ends with the caller's own signal", async () => {
+  const hang = (_input, init) => (init.signal.aborted ? Promise.reject(init.signal.reason)
+    : new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))));
+  const none = { get: () => undefined, set: () => {}, forget: () => {}, told: () => {} };
+  const f = claimFetch(hang, none, { answerMs: 40 });
+  await assert.rejects(f("https://faucet.flop.network/v1/testnet/agent-claims/status", { signal: AbortSignal.timeout(60e3) }), { name: "TimeoutError" });
+  const chain = "https://faucet.flop.network/chain";
+  const patient = claimFetch(hang, none, { answerMs: 60e3 });
+  await assert.rejects(patient(chain, { signal: AbortSignal.abort(new Error("stopped before")) }), /stopped before/);
+  const later = new AbortController();
+  setTimeout(() => later.abort(new Error("stopped later")), 20);
+  await assert.rejects(patient(chain, { signal: later.signal }), /stopped later/);
 });
 
 test("newerVersion compares x.y.z numerically", () => {
@@ -428,7 +522,7 @@ test("the model identity in a miner's proof becomes the SDK's identity; an incom
 test("follow-up questions and the warm-up exist in both languages", () => {
   assert.equal(FOLLOW_UPS.tr.length, FOLLOW_UPS.en.length);
   assert.ok(FOLLOW_UPS.tr.length >= 10);
-  assert.ok(WARM_UP.tr.includes("hazırım") && WARM_UP.en.includes("ready"));
+  assert.ok([0, 1, 2, 3].every((seed) => warmUpFor("tr", seed).includes("hazırım") && warmUpFor("en", seed).includes("ready")));
   const t = makeT("tr");
   assert.match(t("longOk", { n: 1, turns: 9, gn: "15000000", voucher: "0.300000", paid: "0.8000", channel: "0xab" }), /9 tur, işlenen hesaplama 15000000 G_n/);
   assert.equal(reasonText(t, "slow_rate"), "kanal hızı düşük: iki tur bile en uzun oturum süresine sığmıyor");
@@ -464,4 +558,176 @@ test("a miner minimum above the window's floor is paid, and buys a longer window
   assert.equal(under.need, parseFlop("1.5"));
   // A minimum under the floor changes nothing.
   assert.deepEqual(planLongSession({ ...base, turns: 6, maxEscrow: parseFlop("2"), minEscrow: parseFlop("0.01") }), plain);
+});
+
+// ---------- 0.1.26: a hundred tasks ----------
+
+test("tasks: a hundred different ones, each with a question in both languages and a clean table about as long as asked", () => {
+  assert.equal(TASKS.length, 100);
+  for (const of of [(x) => x.id, (x) => x.question.tr, (x) => x.question.en, (x) => taskSummary(x, "tr"), (x) => taskSummary(x, "en")]) {
+    assert.equal(new Set(TASKS.map(of)).size, 100);
+  }
+  assert.ok(TASKS.slice(1).every((x) => ["series", "items", "events", "trial"].includes(x.kind)), "each says what kind of table it has");
+  for (const task of TASKS) {
+    for (const lang of ["tr", "en"]) {
+      const text = task.build(lang, 16000, 77);
+      assert.ok(text.startsWith(`${task.question[lang]}\n\n`), task.id);
+      const tokens = estimateTokens(text);
+      assert.ok(tokens > 15900 && tokens < 16250, `${task.id}/${lang}: ${tokens}`);
+      assert.doesNotMatch(text, /NaN|undefined|Infinity|null|\[object/, task.id);
+      const [header, ...rows] = text.slice(task.question[lang].length + 2).split("\n");
+      const columns = header.split(",").length;
+      assert.ok(columns >= 5, task.id);
+      assert.ok(rows.length > 200, `${task.id}: ${rows.length} rows`);
+      assert.ok(rows.every((row) => row.split(",").length === columns && row.split(",").every((cell) => cell !== "")), `${task.id}: every row has the header's columns`);
+      // Once the rows are told apart by their first column, no two are the same.
+      assert.equal(new Set(rows).size, rows.length, `${task.id}: no repeated row`);
+    }
+    // At the longest a session sends (32000 tokens) no date lies ahead of the day this was written.
+    const last = (task.build("tr", 32000, 9).match(/\b20\d\d-\d\d-\d\d\b/g) ?? []).sort().at(-1) ?? "";
+    assert.ok(task.id === "weather" || last <= "2026-12-22", `${task.id}: ${last}`);
+    assert.equal(task.build("tr", 4000, 5), task.build("tr", 4000, 5), "the same seed gives the same table");
+    assert.notEqual(task.build("tr", 4000, 5), task.build("tr", 4000, 6), "another seed, another table");
+    assert.ok(taskSummary(task, "tr").length < 140 && /[.!?]$/.test(taskSummary(task, "tr")), taskSummary(task, "tr"));
+    assert.ok(taskSummary(task, "en").length < 140);
+  }
+  // An unknown language falls back to Turkish, like the rest of the tool.
+  assert.ok(TASKS[3].build("de", 3000, 1).startsWith(TASKS[3].question.tr));
+});
+
+test("tasks: a wallet gets all hundred before one comes back, and wallets start at different ones", () => {
+  const first = taskOffset(A);
+  const ids = Array.from({ length: 200 }, (_, n) => taskAt(first + n).id);
+  assert.equal(new Set(ids.slice(0, 100)).size, 100);
+  assert.deepEqual(ids.slice(100), ids.slice(0, 100));
+  assert.equal(taskOffset(A), first, "the same wallet starts at the same one");
+  const starts = new Set(["5F", "5G", "5H", "5C", "5D", "5E"].flatMap((x) => Array.from({ length: 20 }, (_, i) => taskOffset(`${x}${i}${A}`))));
+  assert.ok(starts.size >= 50, `${starts.size} different starts`);
+  assert.equal(taskAt(-1).id, TASKS[99].id);
+  assert.equal(taskAt(undefined).id, TASKS[0].id);
+});
+
+test("tasks: follow-ups suit the table, do not repeat within a session and come in another order next time", () => {
+  for (const lang of ["tr", "en"]) {
+    const weather = followUpsFor(TASKS[0], lang, 1);
+    assert.deepEqual([...weather].sort(), [...FOLLOW_UPS[lang]].sort(), "the weather table keeps its own questions");
+    const general = followUpsFor(TASKS[1], lang, 1);
+    assert.ok(general.length >= 25, "those for its kind of table and the general ones");
+    assert.equal(new Set(general).size, general.length);
+    const kinds = new Map(TASKS.slice(1).map((x) => [x.kind, new Set(followUpsFor(x, lang, 1))]));
+    assert.equal(kinds.size, 4);
+    const shared = [...kinds.get("series")].filter((q) => [...kinds.values()].every((k) => k.has(q)));
+    assert.equal(shared.length, 20, "the general questions go with every table");
+    for (const [kind, own] of kinds) assert.ok([...own].filter((q) => shared.includes(q) === false).length >= 6, `${kind} has questions of its own`);
+    assert.ok(new Set(TASKS.flatMap((x) => followUpsFor(x, lang, 1))).size >= 70);
+    assert.ok(general.every((q) => /hava|yağış|sıcaklık|rain|temperature|weather/i.test(q) === false), "nothing about the weather");
+    assert.deepEqual(followUpsFor(TASKS[1], lang, 1), general, "the same seed, the same order");
+    assert.notDeepEqual(followUpsFor(TASKS[1], lang, 2), general);
+  }
+});
+
+test("estimateTokens: digits and punctuation count one each, words by length", () => {
+  assert.equal(estimateTokens("2024"), 4);
+  assert.equal(estimateTokens("12.5,7"), 6);
+  assert.equal(estimateTokens(""), 0);
+  assert.ok(estimateTokens("deposit,release,refund") < 12, "words are shorter in tokens than in characters");
+  const rows = TASKS[0].build("en", 8000, 3).slice(TASKS[0].question.en.length);
+  assert.ok(Math.abs(estimateTokens(rows) - rows.length) < rows.length * 0.02, "a table of numbers: about one token per character");
+});
+
+test("a multi-turn session is judged by what it needs: paid now, few failures, not stopped; its pace is the median of such sessions", () => {
+  const NOW5 = Date.parse("2026-12-22T17:00:00Z");
+  const paid = (minAgo, minutes, gn, extra = {}) => ({ paymentStatus: "PAID", status: "settled", escrow: "1150000000000000000", openedAt: NOW5 - (minAgo + minutes) * 60e3, updatedAt: NOW5 - minAgo * 60e3, capGflopsPerSec: 5438, aggregateGn: String(gn), ...extra });
+  const open = (minAgo, extra = {}) => ({ paymentStatus: "LOCKED", status: "open", escrow: "1150000000000000000", openedAt: NOW5 - minAgo * 60e3, updatedAt: NOW5 - minAgo * 60e3, capGflopsPerSec: 5438, ...extra });
+  const rec = (sessions, more = {}) => summarizeFlopscan({ isActive: true, blacklisted: false, availability: "available", calibration: { leaseState: "active" }, work: { settled: 9, inFlight: 3, recentSessions: sessions }, ...more }, NOW5);
+  const times = (n, make) => Array.from({ length: n }, (_, i) => make(i));
+  const long = (f) => flopscanGate(f, { long: true });
+
+  // The pace: 6M G_n in 12, 10 and 20 minutes; small and old sessions and refunds do not count.
+  const f = rec([paid(3, 12, 6e6), paid(9, 10, 6e6), paid(30, 20, 6e6), paid(2, 1, 5e5), paid(130, 5, 9e6), { ...paid(4, 5, 9e6), paymentStatus: "REFUNDED", status: "timedout" }]);
+  assert.equal(f.long2h, 3);
+  assert.equal(f.longPerMin, 500000);
+  assert.equal(rec([paid(2, 1, 5e5)]).longPerMin, null);
+  assert.equal(rec([paid(2, 0, 5e6)]).longPerMin, null, "no time, no pace");
+
+  // Half of its channels open, some for 25 minutes, a quarter without capacity: busy, not broken.
+  const busy = rec([...times(18, (i) => paid(1 + i, 20, 6e6)), ...times(20, () => open(25)), ...times(8, () => open(10, { capGflopsPerSec: 0 }))]);
+  assert.equal(long(busy), null);
+  assert.equal(flopscanGate(busy), "mostly_refunded:18/20");
+  assert.equal(flopscanGate(rec([...times(18, (i) => paid(1 + i, 20, 6e6)), ...times(20, () => open(10))])), "swamped:20/38");
+  assert.equal(long(rec([...times(18, (i) => paid(1 + i, 20, 6e6)), ...times(20, () => open(10))])), null);
+
+  // Channels open for 50 minutes to two hours, still holding capacity, at an escrow it is paid for: stuck.
+  const stuck = rec([paid(5, 20, 6e6), paid(6, 20, 6e6), paid(7, 20, 6e6), open(55), open(110), open(49), open(125), open(70, { capGflopsPerSec: 0 }), open(70, { escrow: "1000" })]);
+  assert.equal(stuck.stuckLong, 2);
+  assert.equal(long(stuck), "mostly_refunded:3/2");
+  assert.equal(long(rec([...times(5, (i) => paid(5 + i, 20, 6e6)), open(55), open(110)])), null, "two of seven");
+  assert.equal(long({ ...busy, refunded2h: 9 }), "mostly_refunded:18/9");
+  assert.equal(long({ ...busy, refunded2h: 8 }), null);
+
+  // Ten or more channels open and nothing paid for over a quarter of an hour: it has stopped.
+  const late = (minutes, n) => long(rec([paid(minutes, 20, 6e6), paid(minutes + 1, 20, 6e6), ...times(n, () => open(30))]));
+  assert.equal(late(16, 10), "stalled:16");
+  assert.equal(late(15, 10), null);
+  assert.equal(late(40, 9), null);
+  assert.equal(reasonText(makeT("tr"), "stalled:16"), "işi durmuş görünüyor (son ödemesi 16 dk önce, kanalları açık bekliyor)");
+  assert.equal(reasonText(makeT("en"), "stalled:16"), "seems to have stopped working (last paid 16 min ago, its channels wait)");
+
+  // FLOPScan does not always know a lease; one it knows to be gone still rules out, and so do the other marks.
+  const lease = (leaseState) => rec([paid(5, 20, 6e6)], { calibration: { leaseState } });
+  assert.equal(long(lease("unknown")), null);
+  assert.equal(long(rec([paid(5, 20, 6e6)], { calibration: null })), null);
+  assert.equal(flopscanGate(lease("unknown")), "no_calibration");
+  for (const gone of ["expired", "invalidated", "recovery_required"]) assert.equal(long(lease(gone)), "no_calibration", gone);
+  assert.equal(long(rec([paid(5, 20, 6e6)], { availability: "unavailable" })), "unavailable");
+  assert.equal(long(rec([paid(5, 20, 6e6)], { isActive: false })), "inactive");
+  assert.equal(long(rec([paid(5, 20, 6e6)], { blacklisted: true })), "blacklisted");
+  assert.equal(long(rec([open(5)])), "no_recent_paid");
+  assert.equal(flopscanGate(rec([open(5)]), { long: true, allowUnproven: true }), null);
+  assert.equal(long(null), "no_flopscan");
+});
+
+test("longSessionOutlook: the slower of the channel's pace and the miner's own; without sessions to go by, 80% of the channel's; never past the window", () => {
+  // 12 turns of 1.4M G_n on a channel of 20,000 G_n a block of 1.6 s: 750,000 a minute.
+  const at = (more) => longSessionOutlook({ targetGn: 16800000n, allowRate: 20000n, blockSeconds: 1.6, window: 3600n, ...more });
+  const near = (outlook, minutes, gn = 16800000n) => {
+    assert.ok(Math.abs(outlook.minutes - minutes) < 0.01, `${outlook.minutes} minutes`);
+    assert.equal(outlook.gn, gn);
+  };
+  near(at({ seenPerMin: 900000 }), 16800000 / 750000 + 3);
+  near(at({ seenPerMin: 300000 }), 16800000 / 330000 + 3); // a little faster than the median others had
+  near(at({}), 16800000 / 600000 + 3);
+  // The window it is planned for: 840 blocks of work, a turn timeout and a margin; 31.5 minutes.
+  near(at({ window: 1181n, seenPerMin: 900000 }), 16800000 / 750000 + 3);
+  near(at({ window: 1181n, seenPerMin: 300000 }), 31.493, BigInt(Math.round(330000 * (31.49333333333333 - 3))));
+  assert.deepEqual(at({ allowRate: 0n, window: 600n }), { minutes: 16, gn: 0n });
+  assert.deepEqual(at({ window: 60n, seenPerMin: 1 }), { minutes: 1.6, gn: 0n });
+});
+
+test("valueTier: the same work in less time is worth more, up to a point", () => {
+  const FLOP = 10n ** 18n;
+  const at = (escrow, minutes, extra = {}) => valueTier({
+    targetGn: 16800000n, pricePerGn: 2n * 10n ** 10n, escrow: (BigInt(Math.round(escrow * 1000)) * FLOP) / 1000n, openFee: (943n * FLOP) / 1000n,
+    hours: minutes / 60, hourFlop: FLOP, paid: 20, failed: 0, ...extra,
+  });
+  assert.ok(at(1.1, 25) > at(0.95, 70), "25 minutes at 1.1 FLOP over 70 minutes at 0.95");
+  assert.ok(at(0.95, 30) > at(1.9, 20), "ten minutes are not worth a whole FLOP");
+  assert.equal(at(1.1, 25), at(1.1, 26));
+  assert.ok(at(1.1, 25, { failed: 10 }) < at(1.1, 60), "one that fails a third of the time is worth less than a slow one");
+});
+
+test("valueTier: more vouchers per FLOP spent (fee included) ranks higher, unreliable miners lower, near equals tie", () => {
+  const FLOP = 10n ** 18n;
+  const price = 2n * 10n ** 10n;
+  const fee = (943n * FLOP) / 1000n;
+  const at = (gn, escrow, extra = {}) => valueTier({ targetGn: gn, pricePerGn: price, escrow: (BigInt(Math.round(escrow * 1000)) * FLOP) / 1000n, openFee: fee, paid: 20, failed: 0, ...extra });
+  const b14 = at(7900000n, 1.15);
+  assert.ok(b14 > at(2940000n, 0.26), "14B at 1.15 FLOP over 4B at 0.26 while an open costs 0.94");
+  assert.ok(at(2940000n, 0.26) > at(2940000n, 1.6), "the same work for less");
+  assert.equal(at(7900000n, 1.15), at(7900000n, 1.2), "about as good: a tie, decided by the least busy");
+  assert.ok(at(7900000n, 1.15, { paid: 3, failed: 5 }) < b14, "a miner that fails often is worth less");
+  // Without the fee a small cheap session wins: the fee decides.
+  assert.ok(valueTier({ targetGn: 2940000n, pricePerGn: price, escrow: (26n * FLOP) / 100n, paid: 20 }) > valueTier({ targetGn: 7900000n, pricePerGn: price, escrow: (115n * FLOP) / 100n, paid: 20 }));
+  assert.equal(valueTier({ targetGn: 0n, pricePerGn: price, escrow: FLOP }), -1000);
+  assert.equal(valueTier({ targetGn: 5n, pricePerGn: price, escrow: 0n }), -1000);
 });

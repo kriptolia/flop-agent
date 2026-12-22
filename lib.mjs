@@ -107,6 +107,8 @@ export function extractMinerPairs(text) {
   return [...found].map(([address, endpoint]) => ({ address, endpoint }));
 }
 
+const LONG_SESSION_GN = 2e6; // a session of this much compute had several turns with a table
+
 /** Condense a FLOPScan /api/miners/<ss58> record into the numbers the ranking needs. */
 export function summarizeFlopscan(record, nowMs) {
   const work = record?.work ?? {};
@@ -129,6 +131,13 @@ export function summarizeFlopscan(record, nowMs) {
   // refunded only when it expires. A miner opening many such channels is overbooked right now.
   const lastHour = sessions.filter((s) => nowMs - Number(s.openedAt) < 3600e3 && s.capGflopsPerSec !== undefined && s.capGflopsPerSec !== null);
   const zeroCap = lastHour.filter((s) => Number(s.capGflopsPerSec) === 0).length;
+  // Multi-turn sessions stay open for 10 to 50 minutes at a working miner. One open for longer with its capacity still
+  // in place (channels nobody uses lose theirs) has most likely got stuck.
+  const stuckLong = sessions.filter((s) => s.status === "open" && Number(s.capGflopsPerSec ?? 1) > 0 && nowMs - Number(s.openedAt) > 50 * 60e3
+    && nowMs - Number(s.openedAt) < 2 * 3600e3 && (minPaid === null || BigInt(s.escrow ?? 0) >= minPaid)).length;
+  // The pace at which it really worked such sessions off lately: G_n a minute from open to settlement, the median.
+  const paces = paid.map((s) => [Number(s.aggregateGn ?? 0), (Number(s.updatedAt) - Number(s.openedAt)) / 60e3])
+    .filter(([gn, minutes]) => gn >= LONG_SESSION_GN && minutes > 0).map(([gn, minutes]) => gn / minutes).sort((a, b) => a - b);
   return {
     active: record?.isActive === true,
     blacklisted: record?.blacklisted === true,
@@ -147,6 +156,9 @@ export function summarizeFlopscan(record, nowMs) {
     openNow: sessions.filter((s) => s.status === "open").length,
     recentCount: sessions.length,
     opened1h: lastHour.length,
+    stuckLong,
+    long2h: paces.length,
+    longPerMin: paces.length > 0 ? Math.round(paces[Math.floor(paces.length / 2)]) : null,
     worker: record?.workerBuild?.version ?? null,
     cached: false,
   };
@@ -156,13 +168,25 @@ export function summarizeFlopscan(record, nowMs) {
  * What FLOPScan alone rules out. No record means no evidence that the miner serves, so it is not
  * paid unless the user allows unproven miners; a miner whose refunds match or beat its payments in
  * the last 2 hours is never paid.
+ *
+ * `long`: for a multi-turn session. Its channel opens at once, without the miner's acknowledgement, and stays open for
+ * 10 to 90 minutes, so many open channels, some older than 20 minutes or without capacity, are what a busy miner looks
+ * like: on 22 December that left out 198 of 285 miners, the fast ones first, most of them paid minutes ago. What counts
+ * is that it is being paid now, that few sessions fail, and the capacity the chain shows (read before this and again
+ * before the open; FLOPScan does not always know a lease).
  */
-export function flopscanGate(f, { allowUnproven = false } = {}) {
+export function flopscanGate(f, { allowUnproven = false, long = false } = {}) {
   if (f === null) return allowUnproven ? null : "no_flopscan";
   if (f.active === false) return "inactive";
   if (f.blacklisted) return "blacklisted";
-  if (f.lease !== "active") return "no_calibration";
+  if (f.lease !== "active" && (long === false || [null, "unknown"].includes(f.lease) === false)) return "no_calibration";
   if (f.availability === "unavailable") return "unavailable";
+  if (long) {
+    const failed = f.refunded2h + (f.stuckLong ?? 0);
+    if (failed > 0 && failed * 2 >= f.paid2h) return `mostly_refunded:${f.paid2h}/${failed}`;
+    if (f.openNow >= 10 && f.lastPaidMin !== null && f.lastPaidMin > 15) return `stalled:${f.lastPaidMin}`;
+    return f.paid2h === 0 && allowUnproven === false ? "no_recent_paid" : null;
+  }
   const failed2h = f.refunded2h + (f.stuck20m ?? 0);
   if (failed2h > 0 && failed2h >= f.paid2h) return `mostly_refunded:${f.paid2h}/${failed2h}`;
   if ((f.zeroCap1h ?? 0) >= 2 && f.zeroCap1h * 4 >= (f.opened1h ?? 0)) return `overbooked:${f.zeroCap1h}/${f.opened1h}`;
@@ -235,6 +259,38 @@ export function rankCandidates(candidates, options = {}) {
 }
 
 /**
+ * The vouchers a multi-turn session is expected to earn per FLOP it costs (its payment, the channel-open fee, and
+ * `hourFlop` for each of the `hours` it takes: the same work in half the time is worth more), times the miner's chance
+ * to be paid (its sessions of the last two hours). In steps of about 10%, so miners that are about as good tie and the
+ * least busy one of them is taken. Higher is better.
+ */
+export function valueTier({ targetGn, pricePerGn, escrow, openFee = 0n, hours = 0, hourFlop = 0n, paid = 0, failed = 0 }) {
+  const cost = escrow + openFee + (BigInt(Math.round(hours * 1000)) * hourFlop) / 1000n;
+  const voucher = minBig(targetGn * pricePerGn, escrow);
+  if (cost <= 0n || voucher <= 0n) return -1000;
+  const share = Number((voucher * 1000000000n) / cost) / 1e9;
+  const chance = (paid + 1) / (paid + failed + 2);
+  return Math.max(-1000, Math.floor(Math.log(share * chance) / Math.log(1.1)));
+}
+
+const LONG_EDGE_MINUTES = 3; // opening and closing a multi-turn session's channel
+
+/**
+ * What to expect of a multi-turn session: about how many minutes it takes, and how much of `targetGn` gets done. It
+ * goes at the pace its channel allows (`allowRate` a block of `blockSeconds`) or at the miner's own pace with such
+ * sessions lately (`seenPerMin`), whichever is slower; a miner without enough of them (`seenPerMin` null) is taken at
+ * 80% of the channel's pace. A session cannot outlast its `window` (blocks): at a slower pace less gets done in it.
+ */
+export function longSessionOutlook({ targetGn, allowRate, blockSeconds, window, seenPerMin = null }) {
+  const allowed = (Number(allowRate) * 60) / blockSeconds;
+  const pace = Math.min(allowed, seenPerMin === null ? allowed * 0.8 : seenPerMin * 1.1);
+  const most = (Number(window) * blockSeconds) / 60;
+  const needed = pace > 0 ? Number(targetGn) / pace + LONG_EDGE_MINUTES : Infinity;
+  if (needed <= most) return { minutes: needed, gn: targetGn };
+  return { minutes: most, gn: BigInt(Math.round(pace * Math.max(0, most - LONG_EDGE_MINUTES))) };
+}
+
+/**
  * Escrow for one session: what the user wants to spend per session, raised to the miner's
  * force-open floor, to twice the worst turn tariff and to the smallest escrow the miner serves
  * (from its refusals, or the smallest it was recently paid for). { escrow } or { escrow: null, reason }.
@@ -271,6 +327,26 @@ export function promptFor(model, prompt) {
   return /qwen3/i.test(model) && prompt.includes("/no_think") === false ? `${prompt} /no_think` : prompt;
 }
 
+/**
+ * A reply without what a confused model puts around it: a "Final Answer" heading, "\boxed{…}" with a role word after it,
+ * the chat template's "Assistant:", and a word or a passage repeated over and over (kept once). In a session's history
+ * such a reply is imitated by the next ones (22 December: "$$ \boxed{120} $$ Assistant: Assistant: …" from the second
+ * answer on, 120 being the number of words we had asked for).
+ */
+export function tidyReply(text) {
+  const given = String(text ?? "").trim();
+  const left = given
+    .replace(/^[ \t]*[#*]*[ \t]*final answer[ \t]*:?[ \t]*\**[ \t]*:?[ \t]*(?=\r?\n|$|\$|\\|(?<=:[ \t]*\**[ \t]*))/gim, "")
+    .replace(/^[ \t]*(?:\${1,2}\s*)?\\boxed\s*\{[^{}]*\}(?:\s*\${1,2})?(?:\s*(?:Human|User|Assistant)\b\s*:?)*/gm, " ")
+    .replace(/\\boxed\s*\{([^{}]*)\}/g, "$1")
+    .replace(/\bAssistant\s*:\s*/g, "")
+    .replace(/(?:^|\s)(?:Assistant|Human)\s*$/, "")
+    .replace(/(?<!\S)(\S+)(?:\s+\1(?!\S)){4,}/g, "$1")
+    .replace(/(\S.{8,200}?)(?:\s*\1){3,}/gs, "$1")
+    .trim();
+  return left !== given && left.length < 3 ? "" : left;
+}
+
 /** Reply text for display: reasoning blocks removed, whitespace collapsed. */
 export function cleanReply(text) {
   let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, " ").replace(/^\s*<\/think>/, "");
@@ -279,7 +355,8 @@ export function cleanReply(text) {
   // Some miners leak the chat template's role line ("assistant" on its own line, or "Assistant:") before the answer.
   s = s.replace(/^\s*(?:<\|im_start\|>)?assistant\s*(?::|\r?\n)\s*/i, "");
   // Small Qwen3 models sometimes echo switch words such as "/yes" before the answer.
-  return s.replace(/\s+/g, " ").trim().replace(/^(?:\/[A-Za-z_]+\s*)+/, "").trim();
+  const plain = (x) => x.replace(/\s+/g, " ").trim().replace(/^(?:\/[A-Za-z_]+\s*)+/, "").trim();
+  return plain(tidyReply(s)) || plain(s); // nothing but noise is shown as it came
 }
 
 export const PROMPTS = {
@@ -308,7 +385,7 @@ export const PROMPTS = {
 };
 
 /** A small seeded generator (mulberry32): the same seed gives the same table. */
-function seeded(seed) {
+export function seeded(seed) {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -359,17 +436,23 @@ export function dataPrompt(lang, tokens, seed) {
 
 /** Asked after every multi-turn question: a short reply keeps a turn fast (the table, read in seconds, is the compute). */
 export const LONG_BRIEF = {
-  tr: "Yanıtını kısa tut: en fazla ~120 kelime.",
-  en: "Keep your answer short: at most ~120 words.",
+  tr: "Yanıtını kısa tut: birkaç cümle ya da kısa bir liste, düz metin olarak.",
+  en: "Keep your answer short: a few sentences or a short list, in plain text.",
 };
 
-/** The first, small turn of a multi-turn session: it buys the channel and shows the miner answers. */
-export const WARM_UP = {
-  tr: "Merhaba! Birazdan sana bir hava istasyonunun günlük ölçüm tablosunu göndereceğim ve tablo hakkında art arda birkaç soru soracağım. Hazırsan yalnızca \"hazırım\" yaz.",
-  en: "Hi! In a moment I will send you a weather station's daily readings and ask several questions about them in a row. If you are ready, just reply \"ready\".",
+/** Stands in the history for a first answer that was nothing but noise. */
+export const LONG_NO_ANSWER = {
+  tr: "Tabloyu okudum, soruların için hazırım.",
+  en: "I have read the table and am ready for your questions.",
 };
 
-/** Questions about the same table, one per turn after the table's own (they repeat in this order). */
+/** The same after the table, whose task often asks for a whole report: the main findings now, the details turn by turn. */
+export const LONG_FIRST_BRIEF = {
+  tr: `Şimdi yalnızca en önemli bulguları ver; ayrıntıları sonraki sorularda soracağım. ${LONG_BRIEF.tr}`,
+  en: `Give only the main findings now; I will ask for the details in the next questions. ${LONG_BRIEF.en}`,
+};
+
+/** Questions about the weather table (the first task of tasks.mjs), one per turn after the table's own. */
 export const FOLLOW_UPS = {
   tr: [
     "Tablodan aylık bir özet tablo çıkar: her ay için ortalama, en yüksek ve en düşük sıcaklık, toplam yağış ve ortalama nem.",
@@ -505,12 +588,12 @@ export function turnMessages({ table, pairs, question, budgetTokens, tokensOf })
   return { messages: [...head, ...middle, tail], tokens: used, dropped: pairs.length - kept.length };
 }
 
-/** A model's reply as conversation history: reasoning blocks and a leaked role line removed, the text kept as written. */
+/** A model's reply as conversation history: reasoning, leaked role lines and noise removed (see tidyReply), the text kept as written. */
 export function historyText(text) {
   let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^\s*<\/think>/, "");
   const open = s.indexOf("<think>");
   if (open !== -1) s = s.slice(0, open);
-  return s.replace(/^\s*(?:<\|im_start\|>)?assistant\s*(?::|\r?\n)\s*/i, "").trim();
+  return tidyReply(s.replace(/^\s*(?:<\|im_start\|>)?assistant\s*(?::|\r?\n)\s*/i, ""));
 }
 
 /** The model identity a miner's signed info proof names (model_identity), as the SDK takes it; null if incomplete. */
@@ -548,10 +631,10 @@ Seçenekler:
   --max-per-session <FLOP>  oturum başına en çok; miner'ın istediği tutar bunu aşarsa atlanır (varsayılan 0.5; en az --per-session kadar)
   --sessions <n>            spend: en çok oturum (varsayılan 10)
   --model <slug>            yalnız bu modeli sunan miner'lar (ör. qwen/qwen3-8b)
-  --input-tokens <n>        spend: her oturumda gönderilen ölçüm tablosunun yaklaşık uzunluğu (token); hesaplamanın, yani voucher'ın çoğu buradan gelir (varsayılan 16000, en çok 30000; 0 = tablo yok)
+  --input-tokens <n>        spend: her oturumda gönderilen veri tablosunun yaklaşık uzunluğu (token); hesaplamanın, yani voucher'ın çoğu buradan gelir (varsayılan 16000, en çok 30000; 0 = tablo yok)
   --prompt "<metin>"        spend: kendi sorun (tablo gönderilmez)
   --max-tokens <n>          spend: yanıt uzunluğu (varsayılan 1024; --turns ile 256)
-  --turns <n>               spend: çok turlu oturum: tek kanalda tablo ve ardından n soru-cevap, sonra kanal kapatılıp ödetilir (2–40; ağ yoğunken 5 öneriyoruz). Aynı ödemeyle çok daha fazla hesaplama, yani voucher; oturum ödemesi --max-per-session ile sınırlı, bir oturum en çok ~2 saat sürer
+  --turns <n>               spend: çok turlu oturum: tek kanalda tablo ve ardından n soru-cevap, sonra kanal kapatılıp ödetilir (2–40; 12 öneriyoruz, ağ çok yoğunken 5). Aynı ödemeyle çok daha fazla hesaplama, yani voucher; oturum ödemesi --max-per-session ile sınırlı, bir oturum en çok ~2 saat sürer
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
@@ -571,10 +654,13 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     wallet: "Cüzdan: {address}",
     balance: "Bakiye: {free} FLOP (kullanılabilir)",
     loadingMiners: "{count} miner kontrol ediliyor (FLOPScan, uç nokta, zincir kapasitesi); 1–2 dakika sürebilir...",
+    loadingMinersLong: "{count} miner kontrol ediliyor (uç nokta, zincir kapasitesi, FLOPScan); 2–3 dakika sürebilir...",
     githubFound: "GitHub'dan {count} miner adresi okundu.",
+    directoryFound: "Topluluk miner rehberinden {count} yeni miner adresi eklendi (büyük modeller).",
     githubFail: "GitHub okunamadı ({error}); paketteki liste kullanılıyor.",
     rankHeader: "Uygun miner'lar (en iyi önce):",
     rankRow: "{i}. {host}  {model}  PAID(2sa) {paid}  iade {refunded}  son ödeme {last}  kuyruk {inflight}  ödeme {escrow} FLOP  puan {score}{note}",
+    rankPlan: "  {turns} tur ~{min} dk, voucher ≈ {voucher}",
     cachedNote: " (FLOPScan önbelleği)",
     flopscanDown: "FLOPScan şu an yanıt vermiyor; son 30 dakikanın önbelleği kullanılıyor, verisi olmayan miner'a ödeme yapılmıyor.",
     finalityWait: "Ağ blokları geç kesinleştiriyor (fark {lag} blok); kanal açmadan önce bekleniyor...",
@@ -606,7 +692,8 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     reply: "     Yanıt: {reply}",
     sessionFail: "[{n}] Oturum olmadı: {error}",
     planLong: "Plan: çok turlu oturumlar (her biri yaklaşık {turns} tur, en çok {hours} saat), oturum başı en çok {max} FLOP, miner'lara toplam en çok {budget} FLOP, en çok {sessions} oturum (ücretler ayrı). Başlansın mı? (e/h) ",
-    longStart: "[{n}] {host} · {model} · çok turlu: {turns} tur planlandı · pencere {blocks} blok (~{min} dk) · ödeme {escrow} FLOP · hedef ~{gn} G_n (voucher ≈ {voucher})",
+    longStart: "[{n}] {host} · {model} · çok turlu: {turns} tur planlandı · pencere {blocks} blok (en çok ~{min} dk, beklenen ~{run} dk) · ödeme {escrow} FLOP · hedef ~{gn} G_n (voucher ≈ {voucher})",
+    longTask: "     Görev: {task}",
     longOpening: "     Kanal açılıyor; ilk kısa soru gönderiliyor...",
     longOpened: "     Kanal açık ({channel}). Miner yanıt verdi: {reply}",
     longWait: "     {k}. tur için ~{min} dk bekleniyor: kanal hesaplama hakkını zamanla açıyor (blok {block} / {until}). Bu pencere açık kalsın.",
@@ -615,11 +702,21 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     longAnswer: "        Yanıt: {reply}",
     longEndWindow: "     Kanal penceresinin sonu yaklaştı; yeni tur yok.",
     longEndAllowance: "     Kanalın hesaplama hakkı doldu; yeni tur yok.",
-    longEndTurns: "     Planlanan turlar tamam; yapılan iş kaybolmasın diye kanal şimdi kapatılıp ödetiliyor.",
+    longAway: "     Miner şu an yanıt vermiyor ({detail}). Tur işlenmedi, kanal açık duruyor: en çok ~{min} dk beklenip aynı tur yeniden gönderilecek.",
+    longAwayBack: "     Miner yeniden yanıt veriyor; devam ediliyor.",
+    longAwayClose: "     Miner şu an yanıt vermiyor; kanalı ödemeyle kapatabilmek için en çok ~{min} dk bekleniyor.",
+    longEndAway: "     Miner geri gelmedi; yeni tur yok. Yapılan iş için kanal yine de kapatılmaya çalışılacak.",
+    longEndRetiring: "     Miner bu kanala yeni tur almıyor (kanalı bitirmeye almış); yapılan iş için kanal kapatılıyor.",
+    longEndDropped: "     Miner bu kanala ayırdığı kapasiteyi geri almış; kanal artık ödeme yapamaz, yeni tur yok.",
+    longDropped: "[{n}] Miner kanalın kapasitesini geri aldı: işlenen {turns} tur ({gn} G_n) ödenmeyecek, voucher da yazılmayacak. Kilitli {paid} FLOP pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
+    longEndNoCapacity: "     Miner'ın zincirdeki kapasitesi geri gelmedi; yeni tur yok.",
+    longCapacityWait: "     Miner'ın zincirdeki kapasitesi şu an görünmüyor (yeniden ölçülüyor olabilir); kanal o gelmeden ödeme yapamaz. En çok ~{min} dk bekleniyor...",
+    longCapacityBack: "     Miner'ın kapasitesi geri geldi; devam ediliyor.",
+    longEndTurns: "     Planlanan turlar tamam; yapılan iş kaybolmasın diye kanal, hepsini ödeyebildiği anda kapatılacak.",
     longEndStop: "     Durdurma istendi; yeni tur yok.",
     longEndSlow: "     Miner yavaşladı (son tur {sec} sn); yapılan iş kaybolmasın diye kanal şimdi kapatılıyor. Yoğun miner turu kendi süre sınırında kesebiliyor, kesilen tur bütün oturumun ödemesini götürüyor.",
     longEndClosed: "     Kanal artık açık değil; yeni tur yok.",
-    longSettleWait: "     Kapatmadan önce ~{min} dk bekleniyor: kanal işlenen hesaplamayı ancak süresi geldikçe öder.",
+    longSettleWait: "     Kapatmadan önce ~{min} dk bekleniyor: kanal işlenen hesaplamayı ancak süresi geldikçe öder (blok {block} / {until}). Bu pencere açık kalsın.",
     longClosing: "     Kanal kapatılıyor; miner'ın ödemeyi kesinleştirmesi birkaç dakika sürebilir...",
     longOk: "[{n}] Tamam ✓ çok turlu oturum kapandı: {turns} tur, işlenen hesaplama {gn} G_n, voucher ≈ {voucher}; miner'a {paid} FLOP. Kanal {channel}",
     longOrphaned: "[{n}] Kanal kapanışı doğrulanamadı ({note}). {turns} tur, {gn} G_n işlendi; miner öderse sayılır, ödemezse kilitli tutar pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
@@ -629,7 +726,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     minLearnedServer: "     Aynı sunucudaki {n} miner için de bu asgari tutar hatırlanacak.",
     longOpenFail: "     Kanal açıldı ama miner hizmet vermedi: {error}",
     longShrink: "     Miner turu reddetti; geçmiş kısaltılıp bir kez daha deneniyor.",
-    longStopping: "Durduruluyor: süren tur bitince kanal kapatılacak (birkaç dakika sürebilir). Hemen çıkmak için tekrar Ctrl+C (kanal sonra recover ile iade alınır).",
+    longStopping: "Durduruluyor: süren tur bitince kanal kapatılacak (yapılan işin ödenebilmesi için ~10 dk sürebilir). Hemen çıkmak için tekrar Ctrl+C (kanal sonra recover ile iade alınır).",
     longFrozen: "Önceki bir kanal açma işleminin sonucu henüz kesinleşmedi; yeni kanal açılmadı. Birkaç dakika sonra tekrar deneyin.",
     longNoOpen: "     Kanal açılmadı ({error}); ödeme yapılmadı, sıradaki miner deneniyor.",
     longOpenUnconfirmed: "     Kanal açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında doğrulanamadı ({error}); miner'a soru gönderilmedi.",
@@ -637,7 +734,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     unsignedSpend: "     Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride olduğu için FLOP'un SDK'sı işlemi imzalamadı ({error}). Hiçbir şey gönderilmedi, ücret ödenmedi; {sec} sn sonra yeniden denenecek.",
     unsignedStop: "Bağlanılan RPC ucunun zincir görünümü üst üste {n} kez geride kaldı; hiçbir şey ödenmedi. Birkaç dakika sonra yeniden çalıştır; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
     longOpenFailedTx: "     Kanal açılamadı ({error}); ödeme yapılmadı ama açma işleminin ücreti ödendi. Sıradaki miner deneniyor.",
-    longNeedsTable: "--turns ölçüm tablosuyla çalışır; --prompt ya da --input-tokens 0 ile birlikte kullanılamaz.",
+    longNeedsTable: "--turns veri tablosuyla çalışır; --prompt ya da --input-tokens 0 ile birlikte kullanılamaz.",
     badTurns: "--turns için 2 ile {max} arasında bir tam sayı yazın (yazılan: {value}).",
     sdkRecovery: "     SDK kurtarma: {code} ({outcome})",
     openUnknown: "     Ağ kanal açılışını zamanında kesinleştirmedi; kanal yine de açılmış olabilir. Araç izleyip süresi dolunca iade edecek.",
@@ -647,6 +744,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     computeLanded: "     İşlenen hesaplama: {gn} G_n, voucher ≈ {voucher} (FLOPScan kaydından).",
     cheapestHint: "Oturum sınırının ({cap} FLOP) altında uygun miner yok. En uygunu {host}: {need} FLOP. Bunu denemek için: --max-per-session {need}",
     channelSaved: "     Kanal kayıtta: {channel}",
+    channelAdopted: "FLOP SDK'sının oturum kaydında, aracın kaydında olmayan bir kanal bulundu: {channel} ({amount} FLOP). Bekleyen kanallara eklendi; süresi dolunca diğerleri gibi iade edilir.",
     waitRefund: "     İade için bekleniyor: blok {block} / {until} (~{min} dk). Kapatmayın; kapatırsanız sonra recover çalıştırın.",
     waitChain: "     Kanal zincirde henüz görünmüyor; birkaç dakika izleniyor...",
     channelClosed: "     Kanal kapalı; kilitli para kalmadı.",
@@ -671,10 +769,16 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     faucetFullRetry: "     Faucet'in kapasitesi dolu, talep içeri girmedi (hiçbir şey ödenmedi); {sec} sn sonra aynı talep yeniden gönderiliyor ({attempt}/{max})...",
     claimQueuedRetry: "     Talep faucet'in sırasında, hibe henüz gönderilmedi; {sec} sn sonra aynı talep yeniden soruluyor ({attempt}/{max}; iki kez ödenmez)...",
     claimQueuedPatient: "     … {n}. deneme: talep faucet'in sırasında, hibe henüz gönderilmedi; aynı talep yeniden sorulacak (yaklaşık {left} dk daha)...",
+    claimTaken: "     Faucet talebi sıraya aldı; sonucu makbuzuyla soruluyor, ödenince ya da bırakılınca hemen görünür (iki kez ödenmez)...",
     claimQueued: "Talep faucet'in sırasında; hibe sırası gelince bu cüzdana gönderilir. Birkaç dakika sonra claim'i yeniden çalıştır: araç aynı talebi sorup sonucu gösterir (iki kez ödenmez).",
+    claimUnpaid: "     Faucet hibeyi gönderemedi, hiçbir şey ödenmedi ({detail}); yeni bir talep numarasıyla yeniden isteniyor...",
+    claimDropped: "     Faucet sıradaki talebi ödemeden bırakmış; yeni bir talep numarasıyla yeniden isteniyor...",
+    claimHeld: "     Talep faucet'in sırasında ama son cevap farklı: {detail}. Hibe yine de gelebilir; bakiye izleniyor, aynı talep {min} dk sonra yeniden sorulacak (yaklaşık {left} dk daha)...",
+    claimLastAnswer: "     Faucet'in son cevabı: {detail}",
     transferFailedRetry: "     Faucet hibeyi gönderemedi (hiçbir şey ödenmedi); {sec} sn sonra yeni bir talep numarasıyla tekrar deneniyor ({attempt}/{max})...",
     transferFailed: "Faucet hibeyi gönderemedi; hiçbir şey ödenmedi. Birkaç dakika sonra claim'i yeniden çalıştır.",
-    signingHeld: "Faucet şu an hibe imzalamıyor; hiçbir şey ödenmedi. Birkaç saat sonra claim'i yeniden çalıştır.",
+    signingHeld: "Faucet şu an kimseye hibe göndermiyor; hiçbir şey ödenmedi. Biraz sonra claim'i yeniden çalıştır ya da --retry-minutes 180 ekle: araç faucet yeniden ödeyene kadar dener.",
+    signingHeldRetry: "     Faucet şu an kimseye hibe göndermiyor (geçici durdurma; hiçbir şey ödenmedi); {sec} sn sonra aynı talep yeniden gönderilecek (yaklaşık {left} dk daha)...",
     nonceRaised: "     Faucet daha büyük bir talep numarası istedi; yeni numarayla tekrar deneniyor...",
     rateLimitedPause: "     Faucet çok sık istek uyarısı verdi (HTTP 429); {min} dakika bekleyip aynı talebi yeniden göndereceğim...",
     faucetUnreachableRetry: "     Faucet'e ulaşılamadı ({detail}); {sec} sn sonra yeniden denenecek...",
@@ -705,14 +809,17 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     minerCooledDownSlow: "     {host} kanalı geç onayladı ya da hazır değildi; 6 saat boyunca seçilmeyecek.",
     minerCooledDownUnserved: "     {host} açılan kanalda hizmet vermedi; 6 saat boyunca seçilmeyecek.",
     minerCooledDownCut: "     {host} turu yarıda kesti; 6 saat boyunca seçilmeyecek.",
+    minerCooledDownAway: "     {host} yanıt vermez oldu; 6 saat boyunca seçilmeyecek.",
+    minerCooledDownDropped: "     {host} açık kanalın kapasitesini geri aldı; 6 saat boyunca seçilmeyecek.",
     minerCooledDownSlowTurn: "     {host} çok yavaş; sonraki oturumlar başka miner'a gitsin diye 6 saat seçilmeyecek.",
     minersCooling: "Son 6 saatte kanal onaylamayan miner'lar ve aynı sunucudakiler: {n} miner atlanıyor.",
-    promptData: "{question} (+ ~{tokens} token'lık ölçüm tablosu)",
+    promptData: "{question} (+ ~{tokens} token'lık veri tablosu)",
     capacityGone: "     {host} kanal açılmadan doldu (zincirde boş kapasitesi kalmadı); hiçbir şey ödenmeden sıradaki miner'a geçiliyor.",
     errorDetail: "     Ayrıntı ({stage}): {detail}",
     badInputTokens: "--input-tokens en çok {max} olabilir (yazılan: {value}).",
     reason_overbooked: "kapasitesi aşırı dolu (son 1 saatte {detail} kanal kapasitesiz açıldı)",
     reason_swamped: "aşırı yüklü (son kanallarından {detail} hâlâ açık)",
+    reason_stalled: "işi durmuş görünüyor (son ödemesi {detail} dk önce, kanalları açık bekliyor)",
     operatorCooledDown: "     Aynı sunucudaki {n} miner de 6 saat seçilmeyecek.",
     walletBusy: "Bu cüzdanla başka bir kfa komutu çalışıyor ({command}, PID {pid}). İkisi aynı anda kayıt defterine yazarsa kayıtlar silinebilir; o komut bitince yeniden çalıştır (ya da önce o pencerede Ctrl+C).",
     walletBusyStatus: "Not: bu cüzdanla şu an başka bir komut çalışıyor ({command}, PID {pid}); bilgiler yalnız okunuyor.",
@@ -732,6 +839,8 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     congestedAsk: "Yine de devam edilsin mi? (e/h)",
     congestedYes: "--yes ile çalışırken ağ bu kadar yoğunken başlamıyor (yine de denemek için --ignore-busy).",
     summary: "Özet: {ok} oturum tamam, {fail} olmadı. Harcanan: {spent} FLOP. Ağ ücretleri: ~{fees} FLOP. Bakiye: {before} → {after} FLOP.",
+    summaryReturned: "Bu arada eski kanallardan {amount} FLOP geri geldi (bakiyeye eklendi, ücret hesabına katılmadı).",
+    summaryUnasked: "Bu arada cüzdana ~{amount} FLOP geldi (büyük olasılıkla sırada bekleyen faucet hibesi; ücret hesabına katılmadı).",
     summaryCompute: "İşlenen hesaplama: {gn} G_n, voucher ≈ {voucher}. Voucher işlenen hesaplamaya göre yazılır, ödediğin tutara göre değil (16 Aralık'taki ağ yükseltmesinden beri); faucet hibesi ise ödemenin 2 katı.",
     recoverNone: "Bekleyen kanal yok.",
     recoverRow: "{channel} ({status}): {action}",
@@ -766,6 +875,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     action_unknown: "bilinmeyen durum, elle bakılmalı",
     action_uneconomic: "iade ücreti kanaldaki tutardan fazla; ücret düşünce gönderilir",
     refundUneconomic: "     İade ücreti şu an (~{fee} FLOP) kanaldaki tutardan ({amount} FLOP) fazla; iade gönderilmedi. Para kanalda bekler, ücret düşünce recover --send ile alınır.",
+    refundsUneconomic: "     {n} eski kanalda toplam {amount} FLOP bekliyor: iade ücreti şu an (~{fee} FLOP) her birindeki tutardan fazla, iade gönderilmedi. Para kanallarda durur; ücret düşünce recover --send ile alınır.",
     state_Open: "açık",
     state_PendingAck: "miner onayı bekleniyor",
     state_Settling: "ödeme işleniyor",
@@ -819,10 +929,10 @@ Options:
   --max-per-session <FLOP>  most per session; a miner asking more is skipped (default 0.5, at least --per-session)
   --sessions <n>            spend: most sessions (default 10)
   --model <slug>            only miners serving this model (e.g. qwen/qwen3-8b)
-  --input-tokens <n>        spend: rough length of the readings table sent in every session (tokens); most of the compute, so most of the vouchers, comes from it (default 16000, at most 30000; 0 = no table)
+  --input-tokens <n>        spend: rough length of the data table sent in every session (tokens); most of the compute, so most of the vouchers, comes from it (default 16000, at most 30000; 0 = no table)
   --prompt "<text>"         spend: your own prompt (no table is sent)
   --max-tokens <n>          spend: reply length (default 1024; 256 with --turns)
-  --turns <n>               spend: multi-turn sessions: one channel, the table and then n questions and answers, then the channel is closed and paid (2–40; 5 while the network is busy). Far more compute, so vouchers, for the same payment; a session pays at most --max-per-session and takes at most about 2 hours
+  --turns <n>               spend: multi-turn sessions: one channel, the table and then n questions and answers, then the channel is closed and paid (2–40; we suggest 12, or 5 while the network is very busy). Far more compute, so vouchers, for the same payment; a session pays at most --max-per-session and takes at most about 2 hours
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
@@ -842,10 +952,13 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     wallet: "Wallet: {address}",
     balance: "Balance: {free} FLOP (available)",
     loadingMiners: "Checking {count} miners (FLOPScan, endpoint, chain capacity); this can take 1–2 minutes...",
+    loadingMinersLong: "Checking {count} miners (endpoint, chain capacity, FLOPScan); this can take 2–3 minutes...",
     githubFound: "Read {count} miner endpoints from GitHub.",
+    directoryFound: "Added {count} new miner endpoints from the community directory (large models).",
     githubFail: "GitHub could not be read ({error}); using the bundled list.",
     rankHeader: "Usable miners (best first):",
     rankRow: "{i}. {host}  {model}  paid(2h) {paid}  refunded {refunded}  last paid {last}  queue {inflight}  pays {escrow} FLOP  score {score}{note}",
+    rankPlan: "  {turns} turns ~{min} min, voucher ≈ {voucher}",
     cachedNote: " (cached FLOPScan)",
     flopscanDown: "FLOPScan is not answering; using its last 30 minutes of cache, and miners without data are not paid.",
     finalityWait: "The network is finalizing blocks late (lag {lag} blocks); waiting before opening a channel...",
@@ -877,7 +990,8 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     reply: "     Reply: {reply}",
     sessionFail: "[{n}] Session failed: {error}",
     planLong: "Plan: multi-turn sessions (about {turns} turns each, at most {hours} hours), at most {max} FLOP per session, at most {budget} FLOP to miners in total, at most {sessions} sessions (fees extra). Start? (y/n) ",
-    longStart: "[{n}] {host} · {model} · multi-turn: {turns} turns planned · window {blocks} blocks (~{min} min) · paying {escrow} FLOP · target ~{gn} G_n (vouchers ≈ {voucher})",
+    longStart: "[{n}] {host} · {model} · multi-turn: {turns} turns planned · window {blocks} blocks (at most ~{min} min, expected ~{run} min) · paying {escrow} FLOP · target ~{gn} G_n (vouchers ≈ {voucher})",
+    longTask: "     Task: {task}",
     longOpening: "     Opening the channel; sending a short first question...",
     longOpened: "     Channel open ({channel}). The miner answered: {reply}",
     longWait: "     Waiting ~{min} min for turn {k}: the channel opens its compute allowance over time (block {block} / {until}). Keep this window open.",
@@ -886,11 +1000,21 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     longAnswer: "        Reply: {reply}",
     longEndWindow: "     The channel's window is nearly over; no new turn.",
     longEndAllowance: "     The channel's compute allowance is used up; no new turn.",
-    longEndTurns: "     The planned turns are done; closing the channel now so the work done is paid.",
+    longAway: "     The miner is not answering right now ({detail}). The turn was not processed and the channel stays open: waiting up to ~{min} min, then the same turn is sent again.",
+    longAwayBack: "     The miner answers again; going on.",
+    longAwayClose: "     The miner is not answering right now; waiting up to ~{min} min so the channel can be closed and paid.",
+    longEndAway: "     The miner did not come back; no new turn. The channel is closed for the work done if the miner still takes it.",
+    longEndRetiring: "     The miner takes no new turn on this channel (it is retiring it); closing the channel for the work done.",
+    longEndDropped: "     The miner took back the capacity it held for this channel; the channel can no longer pay, no new turn.",
+    longDropped: "[{n}] The miner took back the channel's capacity: the {turns} turns processed ({gn} G_n) will not be paid, and earn no vouchers. The locked {paid} FLOP is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
+    longEndNoCapacity: "     The miner's capacity on chain did not come back; no new turn.",
+    longCapacityWait: "     The chain shows no capacity for the miner right now (it may be being measured again), and the channel cannot pay without it. Waiting up to ~{min} min...",
+    longCapacityBack: "     The miner's capacity is back; going on.",
+    longEndTurns: "     The planned turns are done; the channel is closed as soon as it can pay for all of them.",
     longEndStop: "     Stop requested; no new turn.",
     longEndSlow: "     The miner slowed down (last turn {sec} s); closing the channel now so the work done is paid. A busy miner can cut a turn at its own time limit, and a cut turn takes the whole session's payment with it.",
     longEndClosed: "     The channel is no longer open; no new turn.",
-    longSettleWait: "     Waiting ~{min} min before closing: the channel pays for processed compute only as its time comes.",
+    longSettleWait: "     Waiting ~{min} min before closing: the channel pays for processed compute only as its time comes (block {block} / {until}). Keep this window open.",
     longClosing: "     Closing the channel; the miner's settlement can take a few minutes...",
     longOk: "[{n}] Done ✓ multi-turn session closed: {turns} turns, compute processed {gn} G_n, vouchers ≈ {voucher}; {paid} FLOP to the miner. Channel {channel}",
     longOrphaned: "[{n}] The channel's close could not be confirmed ({note}). {turns} turns, {gn} G_n processed; if the miner settles it counts, otherwise the locked amount is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
@@ -900,7 +1024,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     minLearnedServer: "     The same minimum is kept for the {n} other miner(s) on the same server.",
     longOpenFail: "     The channel opened but the miner did not serve it: {error}",
     longShrink: "     The miner refused the turn; shortening the history and trying once more.",
-    longStopping: "Stopping: the channel is closed once the running turn ends (a few minutes). Press Ctrl+C again to quit at once (then recover refunds the channel).",
+    longStopping: "Stopping: the channel is closed once the running turn ends (up to ~10 min, until it can pay for the work done). Press Ctrl+C again to quit at once (then recover refunds the channel).",
     longFrozen: "An earlier channel open is not final yet; no new channel was opened. Try again in a few minutes.",
     longNoOpen: "     No channel was opened ({error}); nothing was paid, trying the next miner.",
     longOpenUnconfirmed: "     The open transaction was sent, but the network finalizes blocks late, so its outcome was not confirmed in time ({error}); the miner was asked nothing.",
@@ -908,7 +1032,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     unsignedSpend: "     No channel was opened: the RPC endpoint's view of the chain is behind right now, so FLOP's SDK did not sign ({error}). Nothing was sent and no fee was paid; trying again in {sec} s.",
     unsignedStop: "The RPC endpoint's view of the chain was behind {n} times in a row; nothing was paid. Run again in a few minutes; if it keeps happening, add --rpc {rpc} to the end of the command to use another endpoint.",
     longOpenFailedTx: "     The channel could not open ({error}); nothing was escrowed, but the open transaction's fee was paid. Trying the next miner.",
-    longNeedsTable: "--turns works with the readings table; it cannot be combined with --prompt or --input-tokens 0.",
+    longNeedsTable: "--turns works with the data table; it cannot be combined with --prompt or --input-tokens 0.",
     badTurns: "--turns takes a whole number from 2 to {max} (got: {value}).",
     sdkRecovery: "     SDK recovery: {code} ({outcome})",
     openUnknown: "     The network did not finalize the channel open in time; the channel may still have opened. The tool watches it and refunds it when it expires.",
@@ -918,6 +1042,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     computeLanded: "     Compute processed: {gn} G_n, vouchers ≈ {voucher} (from FLOPScan's record).",
     cheapestHint: "No suitable miner under the per-session cap ({cap} FLOP). The cheapest is {host}: {need} FLOP. To try it: --max-per-session {need}",
     channelSaved: "     Channel journaled: {channel}",
+    channelAdopted: "The FLOP SDK's session journal has a channel this tool's journal did not know: {channel} ({amount} FLOP). Added to the pending channels; it is refunded like the others once it expires.",
     waitRefund: "     Waiting to refund: block {block} / {until} (~{min} min). Keep this open; if you close it, run recover later.",
     waitChain: "     The channel is not on chain yet; watching for a few minutes...",
     channelClosed: "     Channel closed; nothing left locked.",
@@ -942,10 +1067,16 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     faucetFullRetry: "     The faucet is at capacity and the claim did not get in (nothing was paid); sending the same request again in {sec} s ({attempt}/{max})...",
     claimQueuedRetry: "     The claim is in the faucet's queue and the grant is not sent yet; asking again with the same request in {sec} s ({attempt}/{max}; it is never paid twice)...",
     claimQueuedPatient: "     … try {n}: the claim is in the faucet's queue and the grant is not sent yet; asking again with the same request (about {left} more minutes)...",
+    claimTaken: "     The faucet took the claim into its queue; its result is asked for with the receipt and shows as soon as it is paid or dropped (it is never paid twice)...",
     claimQueued: "The claim is in the faucet's queue; the grant is sent to this wallet when its turn comes. Run claim again in a few minutes: the tool asks with the same request and shows the result (it is never paid twice).",
+    claimUnpaid: "     The faucet could not send the grant, nothing was paid ({detail}); asking again with a new claim number...",
+    claimDropped: "     The faucet dropped the queued claim without paying it; asking again with a new claim number...",
+    claimHeld: "     The claim is in the faucet's queue, but its last answer is different: {detail}. The grant may still arrive; watching the balance and asking again with the same request in {min} min (about {left} more minutes)...",
+    claimLastAnswer: "     The faucet's last answer: {detail}",
     transferFailedRetry: "     The faucet could not send the grant (nothing was paid); trying again with a new claim number in {sec} s ({attempt}/{max})...",
     transferFailed: "The faucet could not send the grant; nothing was paid. Run claim again in a few minutes.",
-    signingHeld: "The faucet is not signing grants right now; nothing was paid. Run claim again in a few hours.",
+    signingHeld: "The faucet is not sending grants to anyone right now; nothing was paid. Run claim again a little later, or add --retry-minutes 180: the tool keeps trying until the faucet pays again.",
+    signingHeldRetry: "     The faucet is not sending grants to anyone right now (a temporary hold; nothing was paid); sending the same request again in {sec} s (about {left} more minutes)...",
     nonceRaised: "     The faucet asked for a higher claim number; trying again with a new one...",
     rateLimitedPause: "     The faucet asked us to slow down (HTTP 429); waiting {min} minutes, then sending the same request again...",
     faucetUnreachableRetry: "     Could not reach the faucet ({detail}); trying again in {sec} s...",
@@ -976,14 +1107,17 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     minerCooledDownSlow: "     {host} acknowledged late or was not ready; it is skipped for 6 hours.",
     minerCooledDownUnserved: "     {host} did not serve the channel opened for it; it is skipped for 6 hours.",
     minerCooledDownCut: "     {host} cut a turn off; it is skipped for 6 hours.",
+    minerCooledDownAway: "     {host} stopped answering; it is skipped for 6 hours.",
+    minerCooledDownDropped: "     {host} took back an open channel's capacity; it is skipped for 6 hours.",
     minerCooledDownSlowTurn: "     {host} is very slow; it is skipped for 6 hours so the next sessions go to another miner.",
     minersCooling: "Skipping {n} miner(s) that left a channel unacknowledged in the last 6 hours, or share a server with one.",
-    promptData: "{question} (+ a table of ~{tokens} tokens)",
+    promptData: "{question} (+ a data table of ~{tokens} tokens)",
     capacityGone: "     {host} filled up before the open (no free capacity left on chain); moving to the next miner, nothing paid.",
     errorDetail: "     Detail ({stage}): {detail}",
     badInputTokens: "--input-tokens can be at most {max} (given: {value}).",
     reason_overbooked: "overbooked (in the last hour {detail} channels opened with no capacity)",
     reason_swamped: "swamped ({detail} of its latest channels still open)",
+    reason_stalled: "seems to have stopped working (last paid {detail} min ago, its channels wait)",
     operatorCooledDown: "     The {n} other miner(s) on the same server are skipped for 6 hours too.",
     walletBusy: "Another kfa command is running with this wallet ({command}, PID {pid}). If both write the journal at once, records can be lost; run this again once it ends (or press Ctrl+C in that window first).",
     walletBusyStatus: "Note: another command is running with this wallet right now ({command}, PID {pid}); this only reads.",
@@ -1003,6 +1137,8 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     congestedAsk: "Continue anyway? (y/n)",
     congestedYes: "With --yes it does not start while the network is this busy (to try anyway, add --ignore-busy).",
     summary: "Summary: {ok} sessions done, {fail} failed. Spent: {spent} FLOP. Network fees: ~{fees} FLOP. Balance: {before} → {after} FLOP.",
+    summaryReturned: "Meanwhile {amount} FLOP came back from earlier channels (in the balance, left out of the fees).",
+    summaryUnasked: "Meanwhile ~{amount} FLOP arrived in the wallet (most likely a faucet grant that was still queued; left out of the fees).",
     summaryCompute: "Compute processed: {gn} G_n, vouchers ≈ {voucher}. Vouchers follow the compute processed, not the amount paid (since the network upgrade of 16 December); the faucet grant is twice the payment.",
     recoverNone: "No pending channel.",
     recoverRow: "{channel} ({status}): {action}",
@@ -1037,6 +1173,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     action_unknown: "unknown state, check by hand",
     action_uneconomic: "the refund fee is more than the channel holds; sent once fees fall",
     refundUneconomic: "     The refund fee now (~{fee} FLOP) is more than the channel holds ({amount} FLOP); no refund was sent. The money waits in the channel; recover --send takes it back once fees fall.",
+    refundsUneconomic: "     {n} earlier channels hold {amount} FLOP in total: the refund fee now (~{fee} FLOP) is more than each of them holds, so no refund was sent. The money stays in the channels; recover --send takes it back once fees fall.",
     state_Open: "open",
     state_PendingAck: "waiting for the miner's acknowledgement",
     state_Settling: "payment settling",
@@ -1092,7 +1229,7 @@ export function reasonText(t, reason) {
 const REASON_GROUPS = {
   escrow_above_cap: "cap",
   over_budget: "budget", low_balance: "budget",
-  no_recent_paid: "record", mostly_refunded: "record", overbooked: "busy", swamped: "busy",
+  no_recent_paid: "record", mostly_refunded: "record", stalled: "record", overbooked: "busy", swamped: "busy",
   fully_reserved: "busy", too_many_reservations: "busy", no_capacity: "busy", no_cap: "busy", unavailable: "busy",
   slow_rate: "busy", no_rate: "busy", no_identity: "not_ready",
   not_ready: "not_ready",
@@ -1113,27 +1250,75 @@ export function nextClaimNonce(nowMs, floor = 0n) {
 }
 
 /**
- * A fetch that answers repeated GET requests for a faucet's /chain from the first good answer, for
- * `ttlMs`. The SDK reads /chain before every claim; the answer (network and genesis) cannot change
- * within a run, and every request counts toward the faucet's edge rate limit.
+ * fetch() for a claim run, with three things the SDK's faucet client leaves to its caller:
+ * - /chain is read once per `ttlMs`: network and genesis cannot change within a run, and every request counts toward the
+ *   faucet's edge rate limit;
+ * - a single request without an answer is given up after `answerMs`, however long the claim itself may take;
+ * - the receipt of a claim the faucet took is kept (`receipts`: get(nonce), set(nonce, receipt), forget(receipt)). The
+ *   claim itself has to get past "capacity full" every time it is sent, its receipt does not, and the receipt shows at
+ *   once that the faucet paid or dropped the claim. So a claim with a receipt is not sent again: the SDK gets the
+ *   receipt back and goes on asking for the result. Every other time the claim does go out, in case the faucet lost it.
+ *   The SDK reports any other answer about a receipt as "still pending"; `receipts.told(status, body)` gets it as it is.
  */
-export function chainCachingFetch(inner, ttlMs = 30 * 60e3, now = () => Date.now()) {
-  let hit = null;
-  return async (input, init) => {
-    const href = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "");
-    const method = String(init?.method ?? (typeof input === "object" && input !== null && "method" in input ? input.method : "GET")).toUpperCase();
-    let key = null;
+export function claimFetch(inner, receipts, { ttlMs = 30 * 60e3, answerMs = 60e3, now = () => Date.now() } = {}) {
+  let chain = null;
+  let asked = null; // the receipt the last claim was answered with from here
+  const json = (body, status, headers = {}) => new Response(body, { status, headers: { "content-type": "application/json", ...headers } });
+  /** One request with its whole (short) answer, within `answerMs` and the caller's own signal. */
+  const send = async (input, init) => {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(new DOMException("no answer in time", "TimeoutError")), answerMs);
+    const passOn = () => stop.abort(init.signal.reason);
+    if (init?.signal?.aborted) passOn();
+    init?.signal?.addEventListener("abort", passOn, { once: true });
     try {
-      const u = new URL(href);
-      if (method === "GET" && u.hostname.startsWith("faucet.") && u.pathname === "/chain") key = u.origin + u.pathname;
-    } catch { /* not a URL: pass it through */ }
-    if (key === null) return inner(input, init);
-    if (hit !== null && hit.key === key && now() - hit.at < ttlMs) {
-      return new Response(hit.body, { status: 200, headers: { "content-type": "application/json" } });
+      const res = await inner(input, { ...init, signal: stop.signal });
+      const body = await res.text();
+      const headers = new Headers(res.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return { status: res.status, body, answer: new Response(body === "" ? null : body, { status: res.status, headers }) };
+    } finally {
+      clearTimeout(timer);
+      init?.signal?.removeEventListener("abort", passOn);
     }
-    const res = await inner(input, init);
-    if (res.ok) hit = { key, at: now(), body: await res.clone().text() };
-    return res;
+  };
+  return async (input, init) => {
+    let url = null;
+    try {
+      url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? ""));
+    } catch { /* not a URL: pass it through */ }
+    if (url === null || url.hostname.startsWith("faucet.") === false) return inner(input, init);
+    const method = String(init?.method ?? (typeof input === "object" && "method" in input ? input.method : "GET")).toUpperCase();
+    if (method === "GET" && url.pathname === "/chain") {
+      if (chain !== null && chain.origin === url.origin && now() - chain.at < ttlMs) return json(chain.body, 200);
+      const { status, body, answer } = await send(input, init);
+      if (status === 200) chain = { origin: url.origin, at: now(), body };
+      return answer;
+    }
+    if (method === "POST" && url.pathname.endsWith("/agent-claims")) {
+      let claim = null;
+      try {
+        claim = JSON.parse(init.body);
+      } catch { /* not a claim of ours */ }
+      const receipt = claim?.async === true ? receipts.get(claim.nonce) : null;
+      if (receipt && asked !== receipt) {
+        asked = receipt;
+        return json(JSON.stringify({ success: false, status: "pending", receipt }), 202, { "retry-after": "1" });
+      }
+      asked = null;
+      const { status, body, answer } = await send(input, init);
+      const taken = status === 202 ? /"receipt"\s*:\s*"(0x[0-9a-f]{32})"/.exec(body)?.[1] : undefined;
+      if (claim !== null && taken !== undefined && taken !== receipt) receipts.set(claim.nonce, taken);
+      return answer;
+    }
+    const { status, body, answer } = await send(input, init);
+    if (status >= 400 && url.pathname.endsWith("/agent-claims/status")) {
+      receipts.told(status, body);
+      // "receipt_unknown": only the claim itself can tell now.
+      if (status === 404) receipts.forget(String(new Headers(init?.headers).get("authorization")).replace(/^Bearer /i, ""));
+    }
+    return answer;
   };
 }
 
