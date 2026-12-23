@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
   rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, tidyReply, LONG_BRIEF, LONG_FIRST_BRIEF, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, claimFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
-  planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, valueTier, longSessionOutlook,
+  planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, valueTier, longSessionOutlook, servedAgents, typicalGn, expectedGn, endsLikeOurs, turnedAway, spreadLeaders, seeded,
 } from "../lib.mjs";
 import { TASKS, taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "../tasks.mjs";
 import { hexToU8a } from "@polkadot/util";
@@ -193,6 +193,12 @@ test("prompt and reply helpers", () => {
   assert.equal(cleanReply("<think>\nhmm\n</think>\n\nBlokzincir  bir defterdir."), "Blokzincir bir defterdir.");
   assert.equal(cleanReply("Kısa cevap. <think>yarım kalan düşünce"), "Kısa cevap.");
   assert.equal(cleanReply("<think>sadece düşünce"), "");
+  // A closing tag that was never opened: what stands before it is reasoning, unless nothing follows it.
+  assert.equal(cleanReply("```text\n```\n</think>\n\nOrtalama 12,4 °C."), "Ortalama 12,4 °C.");
+  assert.equal(cleanReply("a </think> b </think> Yanıt <think>yarım"), "Yanıt");
+  assert.equal(cleanReply("Ortalama 12,4 °C.\n</think>\n"), "Ortalama 12,4 °C.");
+  assert.equal(historyText("düşünce\n</think>\n\nBirinci satır.\nİkinci satır."), "Birinci satır.\nİkinci satır.");
+  assert.equal(historyText("Birinci satır.\n</think>"), "Birinci satır.");
   assert.equal(cleanReply("/yes /yes Blokzincir, bir defterdir."), "Blokzincir, bir defterdir.");
   assert.equal(cleanReply("Yanıt 1/2 oranında"), "Yanıt 1/2 oranında");
   // A leaked chat-template role line goes; a sentence that merely starts with the word stays.
@@ -528,6 +534,17 @@ test("follow-up questions and the warm-up exist in both languages", () => {
   assert.equal(reasonText(t, "slow_rate"), "kanal hızı düşük: iki tur bile en uzun oturum süresine sığmıyor");
 });
 
+test("parseMinimumEscrow: a miner that serves only channels opened on its own offer names what the others would have to hold (23 December)", () => {
+  const said = 'https://gc-60.tensormesh.app/session/open → 400 {"error":"this channel was opened without an offer of this miner, and its deposit of 1.18 FLOP does not cover its 15 answers (at least 23.70 FLOP). Nothing is charged: the whole deposit returns to you when the window of the channel is over. Please ask ';
+  assert.equal(parseMinimumEscrow(said), parseFlop("23.7"));
+  assert.equal(parseMinimumEscrow("its deposit of 0.4 FLOP does not cover its 1 answer (at least 1.58 FLOP)"), parseFlop("1.58"));
+  // The same operator hours later (edge-58.f.tensormesh.app): the amount had gone unread, and with it its other miners'.
+  const later = 'https://edge-58.f.tensormesh.app/session/open → 400 {"error":"this channel was opened directly on the chain, without an offer signed by this miner, and its deposit of 1.08151 FLOP is below this miner\'s price: at least 6 FLOP for 15 answers. Nothing was calculated and nothing is charged. The whole de';
+  assert.equal(parseMinimumEscrow(later), parseFlop("6"));
+  assert.equal(parseMinimumEscrow("its deposit of 1.08 FLOP is below this miner's price of 0.4 FLOP an answer: at least 6.5 FLOP for 15 answers"), parseFlop("6.5"));
+  assert.equal(parseMinimumEscrow("its deposit of 1.08 FLOP was received. Send at least 3 FLOP next time"), null);
+});
+
 test("a miner's minimum: the current 402 JSON, and the older per-turn sentence", () => {
   const body = 'https://miner02.95-216-35-23.sslip.io/session/open → 402 {"error":"escrow_below_miner_minimum","minEscrowFlop":"1.5","actualEscrowFlop":"0.293984","recommendedEscrowFlop":"5.0","feeMultiplier":100,"whaleTier":false}';
   assert.equal(parseMinimumEscrow(body), parseFlop("1.5"));
@@ -730,4 +747,106 @@ test("valueTier: more vouchers per FLOP spent (fee included) ranks higher, unrel
   assert.ok(valueTier({ targetGn: 2940000n, pricePerGn: price, escrow: (26n * FLOP) / 100n, paid: 20 }) > valueTier({ targetGn: 7900000n, pricePerGn: price, escrow: (115n * FLOP) / 100n, paid: 20 }));
   assert.equal(valueTier({ targetGn: 0n, pricePerGn: price, escrow: FLOP }), -1000);
   assert.equal(valueTier({ targetGn: 5n, pricePerGn: price, escrow: 0n }), -1000);
+});
+
+// ---------- 0.1.27: miners that turn channels like ours away ----------
+
+test("how channels like ours ended: only of agents who were served somewhere, and only about our payment", () => {
+  const now = Date.parse("2026-12-23T10:14:00Z");
+  const flop = (x) => String(parseFlop(x));
+  const at = (ago) => now - ago * 60e3;
+  const paid = (agent, ago, escrow, gn = 17e6) => ({ paymentStatus: "PAID", status: "settled", escrow: flop(escrow), aggregateGn: String(gn), capGflopsPerSec: 26911, agent, openedAt: at(ago), updatedAt: at(ago - 18) });
+  const lost = (agent, ago, escrow, cap = 0) => ({ paymentStatus: "LOCKED", status: "open", escrow: flop(escrow), capGflopsPerSec: cap, agent, openedAt: at(ago), updatedAt: at(ago) });
+  const ends = (...recentSessions) => summarizeFlopscan({ isActive: true, work: { recentSessions } }, now).ends;
+  const all = ends(
+    paid("a", 72, "1.18"), lost("a", 16, "1.18"), lost("b", 17, "1.1503"), lost("idle", 18, "1.18"), paid("c", 40, "10", 5504135), paid("d", 50, "1.18", 18199),
+    { ...lost("b", 30, "1.2"), paymentStatus: "REFUNDED", status: "timedout" }, { ...lost("b", 80, "1.2", 9065), paymentStatus: "REFUNDED", status: "timedout" }, lost("a", 5, "1.18", 26911), lost("a", 400, "1.18"),
+    { ...lost("a", 7, "1.18"), capGflopsPerSec: undefined },
+  );
+  // Newest first: a single turn, a channel still open, one without a known capacity and one from 6 hours ago say nothing.
+  assert.deepEqual(all.map((x) => [x.agent, x.end]), [["a", "dropped"], ["b", "dropped"], ["idle", "dropped"], ["b", "dropped"], ["c", "paid"], ["a", "paid"], ["b", "refunded"]]);
+  const served = servedAgents([all, ends(paid("b", 90, "0.9"))]);
+  assert.deepEqual([...served].sort(), ["a", "b", "c"]);
+  const like = endsLikeOurs(all, parseFlop("1.18"), served);
+  assert.deepEqual(like.map((x) => [x.agent, x.end]), [["a", "dropped"], ["b", "dropped"], ["b", "dropped"], ["a", "paid"], ["b", "refunded"]], "not the wallet that never used one, not the 10 FLOP channel");
+  assert.equal(turnedAway(like), "3/3");
+  assert.deepEqual(endsLikeOurs(all, parseFlop("9"), served).map((x) => x.end), ["paid"]);
+  assert.deepEqual(endsLikeOurs(all, parseFlop("1.6"), served), [], "1.18 to 1.2 FLOP is no payment like 1.6");
+  assert.deepEqual([...servedAgents([[{ end: "paid", agent: null }]])], []);
+});
+
+test("typicalGn: how far sessions at about our payment got, the short ones included; expectedGn caps it at the plan", () => {
+  const now = Date.parse("2026-12-23T14:46:00Z");
+  const paid = (agent, ago, escrow, gn) => ({ paymentStatus: "PAID", status: "settled", escrow: String(parseFlop(escrow)), aggregateGn: String(gn), agent, openedAt: now - ago * 60e3, updatedAt: now - (ago - 3) * 60e3 });
+  const doneOf = (...recentSessions) => summarizeFlopscan({ isActive: true, work: { recentSessions } }, now).done;
+  // One slow miner's sessions at 1 to 1.25 FLOP that afternoon, among a 6 FLOP one, a wallet nobody served, one of yesterday and one still open.
+  const slow = doneOf(
+    paid("a", 9, "1", 1360000), paid("b", 24, "1.06", 5060000), paid("c", 26, "1", 1310000), paid("a", 31, "1", 3440000), paid("d", 47, "6", 19370000),
+    paid("idle", 40, "1", 0), paid("a", 400, "1", 17000000), { ...paid("a", 2, "1", 0), paymentStatus: "LOCKED", status: "open" },
+  );
+  assert.deepEqual(slow.map((x) => x.gn), [1360000, 5060000, 1310000, 3440000, 0, 19370000], "newest first, six hours back, paid ones only");
+  const served = new Set(["a", "b", "c", "d"]);
+  assert.equal(typicalGn(slow, parseFlop("1.04"), served), (1360000 + 5060000 + 1310000 + 3440000) / 4);
+  assert.equal(typicalGn(slow, parseFlop("6"), served), null, "one session says nothing");
+  assert.equal(typicalGn([], parseFlop("1"), served), null);
+  // The latest twelve.
+  const many = doneOf(...Array.from({ length: 12 }, (_, i) => paid("a", 10 + i, "1.03", 17000000)), ...Array.from({ length: 5 }, (_, i) => paid("a", 60 + i, "1.03", 2000000)));
+  assert.equal(typicalGn(many, parseFlop("1.03"), new Set()), 17000000);
+  assert.equal(expectedGn(18959580n, 17000000), 18700000n);
+  assert.equal(expectedGn(18000000n, 17000000), 18000000n);
+  assert.equal(expectedGn(18959580n, 2792500), 3071750n);
+  assert.equal(expectedGn(20000000n, null), 12000000n);
+});
+
+test("turnedAway: two of the miner's last three, or six of its operator's last ten", () => {
+  const list = (text) => [...text].map((c) => ({ end: c === "x" ? "dropped" : c === "r" ? "refunded" : "paid" }));
+  const says = (own, fleet = "") => turnedAway(list(own), list(fleet));
+  assert.equal(says(""), null);
+  assert.equal(says("x"), null, "one says nothing yet");
+  assert.equal(says("xx"), "2/2");
+  assert.equal(says("xpxpppp"), "2/3");
+  assert.equal(says("pxpxxxx"), null, "served again since");
+  assert.equal(says("rrr"), null, "refunds are for the record, not for this");
+  assert.equal(says("", "xxxxxx"), "6/6");
+  assert.equal(says("p", "xxxxxxpxpppxxx"), "7/10", "the fleet of 23 December at 11:30 UTC, two hours in");
+  assert.equal(says("p", "xxxxpppxxp"), "6/10");
+  assert.equal(says("p", "xxxxppppxp"), null);
+  assert.equal(says("p", "pppppxxxxxxxxxx"), null, "served again since");
+});
+
+test("spreadLeaders: the miners as good as the first one in a random order, the others where they were", () => {
+  const miner = (id, tier, roomy = 1, turns = 12) => ({ id, rank: { roomy, tier }, long: { turns } });
+  const ids = (list) => list.map((c) => c.id).join(" ");
+  const first = [..."abcdefgh"].map((id) => miner(id, 9));
+  const others = [miner("i", 9, 1, 5), miner("j", 8), miner("k", 7), miner("l", 9, 0)];
+  const list = [...first, ...others];
+  const before = ids(list);
+  // Always the last of those left: with random() near 1 nothing moves, with 0 the first one goes to the end.
+  assert.equal(ids(spreadLeaders(list, { random: () => 0.999 })), before);
+  assert.equal(ids(spreadLeaders(list, { random: () => 0 })), "b c d e f g h a i j k l");
+  assert.equal(ids(list), before, "the list given is left as it was");
+  // Every one of them comes first about as often.
+  const rand = seeded(7);
+  const times = {};
+  for (let i = 0; i < 4000; i++) {
+    const [top, ...rest] = spreadLeaders(list, { random: rand });
+    times[top.id] = (times[top.id] ?? 0) + 1;
+    assert.equal(ids(rest.slice(7)), "i j k l");
+  }
+  assert.deepEqual(Object.keys(times).sort(), [..."abcdefgh"]);
+  assert.ok(Object.values(times).every((n) => n > 400 && n < 600), JSON.stringify(times));
+});
+
+test("spreadLeaders: with few as good as the first one the next step joins them, no further", () => {
+  const miner = (id, tier, roomy = 1, turns = 12) => ({ id, rank: { roomy, tier }, long: { turns } });
+  const ids = (list) => list.map((c) => c.id).join(" ");
+  const list = [miner("a", 9), miner("b", 9), miner("c", 8), miner("d", 8, 1, 5), miner("e", 8), miner("f", 7), miner("g", 9, 0)];
+  assert.equal(ids(spreadLeaders(list, { random: () => 0 })), "b c e a d f g");
+  // Enough of them: only those.
+  assert.equal(ids(spreadLeaders(list, { least: 2, random: () => 0 })), "b a c d e f g");
+  // One miner, none, or a list without places (single-question sessions): as it is.
+  const plain = [{ id: "x" }, { id: "y" }];
+  assert.equal(spreadLeaders(plain, { random: () => 0 }), plain);
+  assert.deepEqual(spreadLeaders([], { random: () => 0 }), []);
+  assert.equal(ids(spreadLeaders([miner("a", 1)], { random: () => 0 })), "a");
 });

@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, decodeAddress } from "@polkadot/util-crypto";
 import { u8aToHex, hexToU8a } from "@polkadot/util";
-import { deps, main, VERSION, inputTokensFor, minerFetch } from "../kfa.mjs";
+import { deps, main, VERSION, inputTokensFor, minerFetch, fleetOf, evaluateMiners } from "../kfa.mjs";
 import { TESTNET_GENESIS, parseFlop } from "../lib.mjs";
 import { TASKS, taskAt, taskOffset, taskSummary, estimateTokens } from "../tasks.mjs";
 
@@ -156,6 +156,10 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     async timeout(id) {
       const hex = u8aToHex(id);
       const c = chain.channels.get(hex);
+      if (net.refundError) {
+        calls.push(["timeout?", hex]);
+        throw net.refundError;
+      }
       assert.ok(c && c.state === "Open" && chain.block > c.openedAt + c.maxDuration, "timeout only after the end block");
       chain.channels.delete(hex);
       chain.balance += c.escrow;
@@ -270,7 +274,7 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     },
   };
   // Multi-turn sessions: the SDK's LongSession, its spend journal and runtime, as far as kfa uses them.
-  const longState = { cfg: null, turns: [], served: [], closed: null, debited: 0n, opened: [], ...long };
+  const longState = { cfg: null, turns: [], served: [], closed: null, debited: 0n, opened: [], sessions: [], closes: [], states: [], ...long };
   class MinerTurnRejectedError extends Error {
     constructor(status, reason, kind) {
       super(`miner rejected the turn before serving it (HTTP ${status}): ${reason}`);
@@ -288,12 +292,23 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       this.path = join(dir, "spend-test.json");
       longState.journal = this;
     }
-    async acquire() { this.locked = true; }
-    async release() { this.locked = false; }
-    async clearTerminal() {}
-    budgetDebit() { return longState.debited; }
-    async putChannel(record) { this.records.set(record.channel, structuredClone(record)); }
-    state() { return { channels: [...this.records.values()] }; }
+    async acquire() {
+      assert.ok(longState.lockedBy === undefined || longState.lockedBy === this, "spend journal is locked by another one");
+      longState.lockedBy = this;
+    }
+    async release() { if (longState.lockedBy === this) longState.lockedBy = undefined; }
+    held() { assert.equal(longState.lockedBy, this, "spend journal is not locked by this process"); }
+    async clearTerminal() {
+      this.held();
+      for (const [channel, record] of this.records) if (record.state === "closed") this.records.delete(channel);
+    }
+    budgetDebit() { this.held(); return longState.debited; }
+    async putChannel(record) {
+      this.held();
+      this.records.set(record.channel, structuredClone(record));
+      longState.states.push([record.channel, record.state]);
+    }
+    state() { this.held(); return { entries: [], channels: [...this.records.values()] }; }
   }
   // The miner's live cap may change while a session runs: longState.capOf(block, channel) says what the chain shows.
   const capNow = (c) => (longState.capOf ? longState.capOf(chain.block, c) : c.currentCap);
@@ -315,12 +330,26 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       assert.ok(cfg.windowSeconds <= cfg.maxLockSeconds);
       assert.equal(cfg.turnTimeoutSeconds, 300);
       longState.cfg = cfg;
+      if (longState.stopAtOpen === longState.sessions.length) process.emit("SIGINT");
       const refused = typeof longState.openError === "function" ? longState.openError(cfg) : longState.openError;
       if (refused) throw refused;
-      return new LongSession(cfg);
+      await cfg.journal.acquire();
+      const session = new LongSession(cfg);
+      await session.reconcile();
+      return session;
     }
     constructor(cfg) {
-      Object.assign(this, { cfg, verified: 0, agg: 0n, channel: null, failed: false, rejected: false });
+      Object.assign(this, { cfg, verified: 0, agg: 0n, channel: null, failed: false, rejected: false, nth: longState.sessions.length });
+      longState.sessions.push(this);
+    }
+    /** Like the SDK's reconcile(): every channel in the journal that is open on chain and not this session's is left behind. */
+    async reconcile() {
+      for (const record of this.cfg.journal.state().channels) {
+        if (record.state === "closed" || record.channel === this.channel) continue;
+        if (chain.channels.has(record.channel) && record.state !== "orphaned") {
+          await this.cfg.journal.putChannel({ ...record, state: "orphaned", note: "not live in this process" });
+        }
+      }
     }
     remainingBudget() { return this.cfg.budgetPlanck - longState.debited; }
     assertOpeningBudget(escrow) {
@@ -385,6 +414,8 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       chain.channels.set(channel, { state: "Open", openedAt: chain.block, maxDuration: window, escrow, snapshotCap: capacity.rate, currentCap: capacity.cap, authoredOpenedAt: chain.block });
       await cfg.journal.putChannel({ ...record, state: "open", endBlock: (chain.block + window).toString() });
       this.channel = channel;
+      this.openedMs = clock.ms;
+      this.escrow = escrow;
       if (longState.connectError) {
         // Like the SDK's buy(): the channel is orphaned and never becomes live, so close() leaves it alone.
         this.unusable = true;
@@ -401,19 +432,19 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       const c = chain.channels.get(this.channel);
       // kfa sends a turn only once the channel could settle all the work before it.
       if (this.verified > 0) assert.ok(this.agg <= allowOf(c) * (chain.block - c.authoredOpenedAt + 1n), `turn ${this.verified} paced`);
-      longState.turns.push({ env, worst, block: chain.block, before: this.agg, elapsed: chain.block - c.authoredOpenedAt, allow: allowOf(c) });
-      if (longState.stopAt === this.verified) process.emit("SIGINT");
+      longState.turns.push({ env, worst, block: chain.block, before: this.agg, elapsed: chain.block - c.authoredOpenedAt, allow: allowOf(c), miner: cfg.miner, at: clock.ms });
+      if (longState.stopAt === this.verified && (longState.stopNth ?? this.nth) === this.nth) process.emit("SIGINT");
       if (longState.rejectAt === this.verified && this.rejected === false) {
         this.rejected = true;
         if (longState.rejectedMidStream) this.retired = true; // frames were already seen: the SDK does not use the channel again
         throw new MinerTurnRejectedError(400, "prompt longer than the model's context");
       }
-      if (longState.failAt === this.verified) {
+      if (longState.failAt === this.verified || longState.failNth?.[this.nth] === this.verified) {
         this.failed = true;
         throw new Error("miner stream ended before the terminal receipt");
       }
       // Like the SDK's transport: a 400 or 413 keeps the channel, any other failure gives it up.
-      const res = await longState.fetchImpl(`${cfg.endpoint}/session/turn`, { method: "POST", body: "{}" });
+      const res = await cfg.runtime.fetchImpl(`${cfg.endpoint}/session/turn`, { method: "POST", body: "{}" });
       if (res.status === 400 || res.status === 413) {
         const { error, kind } = await res.json();
         throw new MinerTurnRejectedError(res.status, error, kind);
@@ -430,12 +461,21 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       const text = longState.replies?.[this.verified - 1] ?? (warm ? "hazırım" : "<think>\n\n</think>\n\nAylık ortalama 12,4 °C; en yağışlı ay Mart.");
       const bytes = JSON.stringify(env).length;
       // How long the miner held the turn: longState.busyMs[turn index] (its signed receive and done times).
-      const busyMs = longState.busyMs?.[this.verified - 1] ?? 20000;
-      clock.ms += busyMs;
+      const busyMs = (typeof longState.busyMs === "function" ? longState.busyMs(this.nth) : longState.busyMs?.[this.verified - 1]) ?? 20000;
+      if (longState.sideBySide) await deps.sleep(busyMs); // the others go on meanwhile
+      else clock.ms += busyMs;
       const timing = { minerRecvMs: BigInt(clock.ms - busyMs), minerDoneMs: BigInt(clock.ms) };
       return { requestId, channelId: this.channel, replayed: false, receipt: { gN: gn, output: new TextEncoder().encode(text), promptTokens: BigInt(Math.floor(bytes * 0.95)), completionTokens: 400n, ...timing } };
     }
     async close() {
+      try {
+        return await this.closeNow();
+      } finally {
+        await this.cfg.journal.release();
+      }
+    }
+    async closeNow() {
+      this.closedMs = clock.ms;
       if (this.neverOpened) await this.cfg.journal.putChannel(this.neverOpened);
       if (this.channel !== null) {
         const c = chain.channels.get(this.channel);
@@ -447,10 +487,15 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
         } else {
           assert.ok(this.agg <= allowOf(c) * (chain.block - c.authoredOpenedAt), "settleable when closed");
           chain.channels.delete(this.channel);
+          longState.closes.push({ miner: this.cfg.miner, at: clock.ms, agg: this.agg });
           longState.closed = { agg: this.agg, escrow: c.escrow, turns: this.verified, elapsed: chain.block - c.authoredOpenedAt, left: c.openedAt + c.maxDuration - chain.block };
           await this.cfg.journal.putChannel({ ...record, state: "closed", turns: this.verified });
         }
       }
+      this.channel = null;
+      // The SDK reads the chain again after a close: here the first one's takes long.
+      if (longState.slowReadMs !== undefined && longState.closes.length === 1) await deps.sleep(longState.slowReadMs);
+      await this.reconcile();
       return { debited: 0n, unresolved: [], channels: this.cfg.journal.state().channels };
     }
   }
@@ -459,6 +504,7 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     assert.match(cfg.endpoint, /^https:\/\//);
     longState.fetchImpl = cfg.fetchImpl;
     return {
+      fetchImpl: cfg.fetchImpl,
       finalizedBlock: async () => chain.block,
       channel: async (id) => {
         const c = chain.channels.get(u8aToHex(id));
@@ -511,7 +557,7 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
     },
     waitForAvailableBalance: async () => true,
   };
-  const sleep = async (ms) => {
+  const pass = (ms) => {
     clock.ms += ms;
     chain.block += BigInt(Math.round(ms / 1160));
     if (chain.lagUntil !== null && clock.ms >= chain.lagUntil) chain.lag = 0n;
@@ -525,6 +571,29 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       }]);
       chain.settleAt = null;
     }
+  };
+  // Sessions side by side (longState.sideBySide): time passes only when everyone waits, up to the next one to wake.
+  const waits = [];
+  let moving = false;
+  const move = async () => {
+    while (waits.length > 0) {
+      for (let i = 0; i < 12; i++) await new Promise((resolve) => setImmediate(resolve)); // whoever can go on does
+      waits.sort((a, b) => a.at - b.at);
+      const next = waits.shift();
+      if (next.at > clock.ms) pass(next.at - clock.ms);
+      next.wake();
+    }
+    moving = false;
+  };
+  const sleep = async (ms) => {
+    if (longState.sideBySide !== true) return pass(ms);
+    return new Promise((wake) => {
+      waits.push({ at: clock.ms + ms, wake });
+      if (moving === false) {
+        moving = true;
+        move();
+      }
+    });
   };
   return { clock, chain, net, calls, api, capacities, longState, flopscan, proofs, deps: { sdk, fetch, now: () => clock.ms, sleep } };
 }
@@ -541,8 +610,9 @@ function freshHome() {
 test.beforeEach(freshHome);
 test.afterEach(() => Object.assign(deps, original));
 
+/** Runs kfa in the world `w`; equally good miners are taken in the list's order unless `w.deps.spread` says otherwise. */
 async function run(w, args) {
-  Object.assign(deps, w.deps);
+  Object.assign(deps, { spread: (miners) => miners }, w.deps);
   const lines = [];
   const keep = { log: console.log, error: console.error };
   console.log = (...a) => lines.push(a.join(" "));
@@ -1670,6 +1740,13 @@ test("the polkadot client's connection noise becomes one short note; KFA_DEBUG s
   } finally {
     delete process.env.KFA_DEBUG;
   }
+  w.api.query.system.account = async (...a) => {
+    console.error("2026-12-23 11:22:14", "       RPC-CORE:", "getFinalizedHead(): BlockHash:: -32999: RPC rate limit exceeded");
+    return account(...a);
+  };
+  const busy = await run(w, ["status", "--keystore", keystore]);
+  assert.equal((busy.out.match(/FLOP'un bağlantı noktası şu an çok yoğun; araç biraz bekleyip yeniden soruyor/g) ?? []).length, 1, busy.out);
+  assert.doesNotMatch(busy.out, /RPC-CORE|bağlantı koptu/);
 });
 
 // ---------- 0.1.20 ----------
@@ -2059,7 +2136,7 @@ test("--turns: a miner that refuses for its minimum is not cooled down; its serv
   assert.equal(first.code, 0, first.out);
   assert.match(first.out, /\[1\] Miner bu ödemeyle hizmet vermiyor: kanal başına en az 1\.5000 FLOP istiyor \(bu kanal 0\.\d{4} FLOP/);
   assert.match(first.out, /Bu miner oturum başına en az 1\.5000 FLOP istiyor/);
-  assert.match(first.out, /Aynı sunucudaki \d+ miner için de bu asgari tutar hatırlanacak\./);
+  assert.match(first.out, /Aynı işletmecinin öteki \d+ miner'ı için de bu asgari tutar hatırlanacak\./);
   assert.doesNotMatch(first.out, /6 saat boyunca seçilmeyecek/, "a minimum is not a fault");
   const minimums = JSON.parse(readFileSync(join(home, "miner-minimums.json"), "utf8"));
   assert.equal(minimums[GOOD.address].min, parseFlop("1.5").toString());
@@ -2077,7 +2154,7 @@ test("--turns: a miner that refuses for its minimum is not cooled down; its serv
   assert.match(second.out, /Tamam ✓ çok turlu oturum kapandı/);
 });
 
-test("recover: a refund whose fee is more than the channel holds is not sent", async () => {
+test("recover: a refund that hardly pays for its fee is not sent", async () => {
   const w = longWorld({ failAt: 1 });
   const { code } = await run(w, longArgs());
   assert.equal(code, 0);
@@ -2089,11 +2166,16 @@ test("recover: a refund whose fee is more than the channel holds is not sent", a
   w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: channel.escrow + 1n }) }) } };
   const back = await run(w, ["recover", "--keystore", keystore, "--send"]);
   assert.equal(back.code, 0, back.out);
-  assert.match(back.out, /İade ücreti şu an \(~\d+\.\d{4} FLOP\) kanaldaki tutardan \(\d+\.\d{4} FLOP\) fazla; iade gönderilmedi/);
-  assert.match(back.out, /iade ücreti kanaldaki tutardan fazla; ücret düşünce gönderilir/);
+  assert.match(back.out, /İade ücreti şu an \(~\d+\.\d{4} FLOP\) kanaldaki tutara \(\d+\.\d{4} FLOP\) göre çok yüksek; iade gönderilmedi/);
+  assert.match(back.out, /iade ücreti kanaldaki tutara göre çok yüksek; ücret düşünce gönderilir/);
+  assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 0);
+  // Nor is one that returns only a little more than its fee: the fee can rise until a block takes it (22 December:
+  // priced at ~1.14 FLOP, paid 1.39, returned 1.15).
+  w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: (channel.escrow * 78n) / 100n }) }) } };
+  assert.match((await run(w, ["recover", "--keystore", keystore, "--send"])).out, /göre çok yüksek; iade gönderilmedi/);
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 0);
   // Once fees fall it goes out.
-  w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: channel.escrow / 10n }) }) } };
+  w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: (channel.escrow * 76n) / 100n }) }) } };
   const later = await run(w, ["recover", "--keystore", keystore, "--send"]);
   assert.equal(later.code, 0, later.out);
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 1);
@@ -2110,17 +2192,37 @@ test("refunds that cost more than they return are said in one line before a clai
   w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: parseFlop("1.392") }) }) } };
   const rows = [row("a", parseFlop("0.2939")), row("b", parseFlop("1.15")), row("c", parseFlop("1"))];
   write(rows);
-  const line = /3 eski kanalda toplam 2\.4439 FLOP bekliyor: iade ücreti şu an \(~1\.3920 FLOP\) her birindeki tutardan fazla, iade gönderilmedi/g;
+  const line = /3 eski kanalda toplam 2\.4439 FLOP bekliyor: iade ücreti şu an \(~1\.3920 FLOP\) her birindeki tutara göre çok yüksek, iade gönderilmedi/g;
   const claim = await run(w, ["claim", "--keystore", keystore]);
   assert.equal(claim.code, 0, claim.out);
   assert.equal((claim.out.match(line) ?? []).length, 1, claim.out);
-  assert.doesNotMatch(claim.out, /kanaldaki tutardan/);
+  assert.doesNotMatch(claim.out, /kanaldaki tutara/);
   const spend = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
   assert.equal((spend.out.match(line) ?? []).length, 1, spend.out);
   write(rows.slice(0, 1));
   const one = await run(w, ["claim", "--keystore", keystore]);
-  assert.match(one.out, /İade ücreti şu an \(~1\.3920 FLOP\) kanaldaki tutardan \(0\.2939 FLOP\) fazla; iade gönderilmedi/);
+  assert.match(one.out, /İade ücreti şu an \(~1\.3920 FLOP\) kanaldaki tutara \(0\.2939 FLOP\) göre çok yüksek; iade gönderilmedi/);
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 0);
+});
+
+test("a refund sent before a run whose outcome was not seen in time is said; one that was refused is not", async () => {
+  const w = world();
+  const channelId = u8aToHex(randomBytes(32));
+  w.chain.channels.set(channelId, { state: "Open", openedAt: 460000n, maxDuration: 600n, escrow: parseFlop("3") });
+  const row = { id: "a", channelId, miner: GOOD.address, endpoint: GOOD.endpoint, model: "qwen/qwen3-8b", escrow: String(parseFlop("3")), status: "failed", createdAt: "2026-11-30T12:00:00.000Z" };
+  writeFileSync(join(home, `journal-${agent.address}.json`), JSON.stringify({ version: 1, address: agent.address, faucet: null, channels: [row] }));
+  w.net.refundError = Object.assign(new Error("Transaction outcome unconfirmed after 120 s"), { code: "TRANSACTION_UNCONFIRMED" });
+  const late = await run(w, ["claim", "--keystore", keystore]);
+  assert.equal(late.code, 0, late.out);
+  assert.ok(late.out.includes(`İade gönderildi ama ağ geç kesinleştirdiği için sonucu görülemedi (kanal ${channelId.slice(0, 10)}…); sonraki komutta yeniden bakılacak.`), late.out);
+  assert.equal(journalOf().channels[0].status, "failed", "looked at again by the next command");
+  w.net.refundError = new Error("refusing to sign: the finalized head is stale");
+  const refused = await run(w, ["claim", "--keystore", keystore]);
+  assert.doesNotMatch(refused.out, /İade gönderildi/);
+  w.net.refundError = null;
+  const paid = await run(w, ["claim", "--keystore", keystore]);
+  assert.match(paid.out, /İade edildi: 3\.0000 FLOP/);
+  assert.equal(w.calls.filter((c) => c[0] === "timeout?").length, 2);
 });
 
 test("claim: a connection that drops right after the grant is waited out quietly: no stack traces, no second claim", async () => {
@@ -2242,6 +2344,52 @@ test("--turns: a miner closed early for a slow turn sits out the rest of the run
   assert.ok(first && second, out);
   assert.ok(out.includes(`${first} çok yavaş; sonraki oturumlar başka miner'a gitsin diye 6 saat seçilmeyecek.`), out);
   assert.notEqual(second, first, "the slow miner is not picked again in the same run");
+});
+
+test("--turns: one slow turn does not end the session: the next ones go on with half the table, and all of it is paid", async () => {
+  const w = longWorld({ busyMs: { 1: 169000 } });
+  w.capacities.set(PRICEY.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2", "--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /1\. tur ✓[^\n]*\n[^\n]*Yanıt:[^\n]*\n +Miner yavaşladı \(son tur 169 sn\); sonraki turlar daha küçük tabloyla sürüyor/);
+  assert.doesNotMatch(out, /kanal şimdi kapatılıyor/);
+  const [first, second] = w.longState.sessions;
+  const turns = w.longState.turns.filter((x) => x.miner === first.cfg.miner);
+  assert.equal(turns.length, 4, "the warm-up and all three turns");
+  const size = (x) => estimateTokens(x.env.messages[0].content);
+  assert.ok(size(turns[1]) > 30000, `${size(turns[1])}`);
+  // The slow table is left behind for the next task's, about half as long, and that one is kept.
+  assert.ok(size(turns[2]) > 15500 && size(turns[2]) < 18500, `${size(turns[2])}: 90 s of the 169`);
+  assert.equal(turns[2].env.messages.length, 1);
+  assert.ok(turns[2].env.messages[0].content.startsWith(taskOf(1).question.tr));
+  assert.equal(turns[3].env.messages[0].content, turns[2].env.messages[0].content);
+  assert.deepEqual(journalOf().channels.map((c) => c.status), ["settled", "settled"]);
+  assert.match(out, /\[1\] Tamam ✓ çok turlu oturum kapandı: 3 tur/);
+  // The miner is left alone for a while all the same.
+  assert.ok(out.includes(`${first.cfg.endpoint.replace("https://", "")} çok yavaş; sonraki oturumlar başka miner'a gitsin diye 6 saat seçilmeyecek.`), out);
+  assert.notEqual(second.cfg.miner, first.cfg.miner);
+});
+
+test("--turns: a second slow turn closes the channel, and so does one near the miner's time limit or the last one", async () => {
+  for (const [busyMs, turns, eased] of [[{ 1: 169000, 2: 160000 }, 2, true], [{ 1: 201000 }, 1, false], [{ 3: 169000 }, 3, false]]) {
+    freshHome();
+    const w = longWorld({ busyMs });
+    const { code, out } = await run(w, longArgs());
+    assert.equal(code, 0, out);
+    const at = Object.keys(busyMs).at(-1);
+    assert.ok(out.includes(`Miner yavaşladı (son tur ${busyMs[at] / 1000} sn); yapılan iş kaybolmasın diye kanal şimdi kapatılıyor.`), out);
+    assert.equal(/daha küçük tabloyla sürüyor/.test(out), eased, out);
+    assert.match(out, new RegExp(`\\[1\\] Tamam ✓ çok turlu oturum kapandı: ${turns} tur`));
+    assert.match(out, /çok yavaş; sonraki oturumlar başka miner'a gitsin/);
+  }
+});
+
+test("--turns: the slower the turn, the smaller the next table", async () => {
+  const w = longWorld({ busyMs: { 1: 198000 } });
+  const { code, out } = await run(w, longArgs());
+  assert.equal(code, 0, out);
+  const [, , next] = w.longState.turns.map((x) => estimateTokens(x.env.messages[0].content));
+  assert.ok(next > 12000 && next < 15500, `${next}: 90 s of the 198`);
 });
 
 test("--turns: an open whose outcome was not confirmed in time is not held against the miner, and the refund wait shows the real window", async () => {
@@ -2696,14 +2844,16 @@ test("spend --turns uses a miner that only the community directory lists, once i
   assert.match(out, /Tamam ✓/);
 });
 
-test("a connection that drops while the miners are checked does not make them look full or without capacity", async () => {
+const NODE_IS_BUSY = "-32999: RPC rate limit exceeded";
+
+for (const said of ["WebSocket is not connected", NODE_IS_BUSY]) test(`the chain cannot be read while the miners are checked (${said}): they do not look full or without capacity`, async () => {
   const w = longWorld();
   w.capacities.set(PRICEY.address, PLENTY(w));
   const read = w.deps.sdk.computeChannel.readMinerCapacity;
   const down = { from: 0, to: 0, reads: 0 };
   w.deps.sdk = { ...w.deps.sdk, computeChannel: { ...w.deps.sdk.computeChannel, readMinerCapacity: async (...a) => {
     down.reads++;
-    if (w.clock.ms >= down.from && w.clock.ms < down.to) throw new Error("WebSocket is not connected");
+    if (w.clock.ms >= down.from && w.clock.ms < down.to) throw new Error(said);
     return read(...a);
   } } };
   const ranked = async (seconds) => {
@@ -2711,7 +2861,7 @@ test("a connection that drops while the miners are checked does not make them lo
     return ranks((await run(w, minersLong("--no-github"))).out);
   };
   const usual = await ranked(0);
-  assert.ok(usual.length >= 2 && usual[0].startsWith("miner08"), usual.join());
+  assert.ok(usual.length >= 2 && usual.some((x) => x.startsWith("miner08")), usual.join());
   assert.deepEqual(await ranked(30), usual, "half a minute");
   assert.deepEqual(await ranked(3600), [], "an hour");
   assert.ok(down.reads < 200, `it gives up after a minute: ${down.reads} reads`);
@@ -3182,4 +3332,685 @@ test("the summary tells a grant that arrived unasked from the network fees", asy
     assert.match(out, long ? /Ağ ücretleri: ~0\.0084 FLOP/ : /Ağ ücretleri: ~0\.0168 FLOP/, out);
     assert.match(out, /Bu arada cüzdana ~15\.4000 FLOP geldi \(büyük olasılıkla sırada bekleyen faucet hibesi/);
   }
+});
+
+// ---------- 0.1.27 ----------
+
+/** Channels as FLOPScan lists them: [minutes ago, agent, "paid" | "lost" | "open", payment]. */
+const channelsOf = (w, rows) => rows.map(([ago, agent, how, escrow = "0.5"]) => ({
+  paymentStatus: how === "paid" ? "PAID" : "LOCKED", status: how === "paid" ? "settled" : "open", escrow: String(parseFlop(escrow)), agent,
+  capGflopsPerSec: how === "lost" ? 0 : 20000, openedAt: w.clock.ms - ago * 60e3, updatedAt: w.clock.ms - (how === "paid" ? ago - 15 : ago) * 60e3,
+  ...(how === "paid" ? { aggregateGn: "7000000" } : {}),
+}));
+const withChannels = (w, base, rows) => () => {
+  const r = base();
+  r.work.recentSessions.push(...channelsOf(w, rows));
+  return r;
+};
+
+test("--turns: a miner that turns channels like ours away is passed over, and says why (23 December)", async () => {
+  const w = longWorld();
+  w.capacities.set(PRICEY.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const usual = w.flopscan.get(GOOD.address);
+  // Two of its last three went to waste: their agents were served elsewhere, so they do use their channels.
+  w.flopscan.set(PRICEY.address, withChannels(w, usual, [[90, "a", "paid"], [80, "b", "paid"]]));
+  w.flopscan.set(GOOD.address, withChannels(w, usual, [[60, "c", "paid"], [30, "a", "lost"], [20, "b", "lost"], [4, "a", "open"]]));
+  const list = await run(w, ["miners", "--no-github", "--turns", "3", "--max-per-session", "1", "--all"]);
+  assert.match(list.out, /miner08\.95-216-35-23\.sslip\.io: bu tutarda ödemeyle açılan son kanalları geri çevirmiş \(2\/3\)/);
+  assert.doesNotMatch(list.out, /^\d+\. miner08\./m, "not among the suitable ones");
+  assert.match(list.out, /^1\. pc2-flop\.a8journey\.com/m);
+  const { code, out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /\[1\] pc2-flop\.a8journey\.com/);
+  const left = async (rows) => {
+    w.flopscan.set(GOOD.address, withChannels(w, usual, rows));
+    return /miner08\S+: bu tutarda ödemeyle açılan son kanalları geri çevirmiş/.test((await run(w, ["miners", "--no-github", "--turns", "3", "--max-per-session", "1", "--all"])).out);
+  };
+  assert.equal(await left([[30, "a", "lost"], [20, "b", "lost"]]), true);
+  assert.equal(await left([[30, "x", "lost"], [20, "y", "lost"], [10, "z", "lost"]]), false, "wallets nobody served: unused channels");
+  assert.equal(await left([[30, "a", "lost", "3"], [20, "b", "lost", "3"], [10, "a", "lost", "0.2"]]), false, "other payments");
+  assert.equal(await left([[30, "a", "lost"], [20, "b", "lost"], [18, "a", "paid"], [17, "b", "paid"]]), false, "served again since");
+  // About as good otherwise, the one whose channels like ours end well goes first.
+  w.flopscan.set(PRICEY.address, withChannels(w, usual, Array.from({ length: 6 }, (_, i) => [60 + i, "a", "paid"])));
+  const mixed = [[30, "a", "paid"], [31, "a", "paid"], [32, "b", "lost"], [33, "b", "paid"], [34, "a", "lost"], [35, "a", "paid"]];
+  assert.equal(await left(mixed), false);
+  assert.match((await run(w, longArgs("--max-per-session", "1"))).out, /\[1\] pc2-flop\.a8journey\.com/);
+  // Five of its latest eight channels like ours were paid: worse than a miner with fewer payments and no such loss,
+  // however many other payments it had meanwhile.
+  const many = () => { const r = usual(); r.work.recentSessions.push(...Array.from({ length: 12 }, (_, i) => ({ ...r.work.recentSessions[0], agent: `m${i}`, escrow: String(parseFlop("0.05")) }))); return r; };
+  w.flopscan.set(GOOD.address, withChannels(w, many, mixed.concat([[36, "b", "paid"], [37, "b", "lost"]])));
+  w.flopscan.set(PRICEY.address, withChannels(w, () => { const r = usual(); r.work.recentSessions.splice(1); return r; }, [[60, "a", "paid"], [61, "b", "paid"], [62, "a", "paid"]]));
+  assert.match((await run(w, longArgs("--max-per-session", "1"))).out, /\[1\] pc2-flop\.a8journey\.com/);
+});
+
+test("--turns: an operator that starts turning channels like ours away takes its whole fleet out (23 December, gc-01 to gc-78)", async () => {
+  assert.equal(fleetOf("https://gc-60.tensormesh.app"), "fleet:gc-#.tensormesh.app");
+  assert.equal(fleetOf("https://edge-56.f.tensormesh.app:8443"), "fleet:edge-#.f.tensormesh.app");
+  assert.equal(fleetOf("https://miner08.95-216-35-23.sslip.io"), "server:95-216-35-23");
+  for (const alone of ["https://legendbtc.trade", "https://m1.example", "https://abc-12.trycloudflare.com", "https://x7-8645.proxy.runpod.net", "https://node3.duckdns.org", "https://miner.oblikhan.dev", "not a url"]) assert.equal(fleetOf(alone), null, alone);
+  assert.equal(fleetOf("https://flop-node-2.tail93031a.ts.net"), "fleet:flop-node-#.tail93031a.ts.net");
+
+  const w = longWorld();
+  for (const m of [PRICEY, FLAKY]) w.capacities.set(m.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const usual = w.flopscan.get(GOOD.address);
+  w.flopscan.set(FLAKY.address, usual);
+  // FLAKY and PRICEY are pc1 and pc2 of one operator; each has served its own last two, so neither is out by itself.
+  const rows = (n, from) => Array.from({ length: n }, (_, i) => [from + i, i % 2 ? "a" : "b", "lost"]);
+  w.flopscan.set(GOOD.address, withChannels(w, usual, [[100, "a", "paid"], [95, "b", "paid"], [90, "a", "lost"]]));
+  w.flopscan.set(PRICEY.address, withChannels(w, usual, [[16, "a", "paid"], [17, "b", "paid"], [18, "a", "paid"], ...rows(3, 20)]));
+  w.flopscan.set(FLAKY.address, withChannels(w, usual, [[16, "a", "paid"], [17, "b", "paid"], ...rows(5, 30)]));
+  const args = ["miners", "--no-github", "--turns", "3", "--max-per-session", "1", "--all"];
+  assert.match((await run(w, args)).out, /^\d+\. pc[12]-flop\.a8journey\.com/m, "five of the last ten: not yet");
+  w.flopscan.set(PRICEY.address, withChannels(w, usual, [[16, "a", "paid"], [17, "b", "paid"], ...rows(3, 20)]));
+  const list = await run(w, args);
+  for (const host of ["pc1", "pc2"]) {
+    assert.match(list.out, new RegExp(`${host}-flop\\.a8journey\\.com: aynı işletmecinin miner'ları bu tutarda ödemeyle açılan son kanalları geri çevirmiş \\(6/10\\)`), list.out);
+  }
+  assert.match(list.out, /^1\. miner08\.95-216-35-23\.sslip\.io/m);
+  // The latest ten of the whole fleet, whichever of its miners is looked at first.
+  for (const [fine, bad, host] of [[PRICEY, FLAKY, "pc2"], [FLAKY, PRICEY, "pc1"]]) {
+    w.flopscan.set(fine.address, withChannels(w, usual, Array.from({ length: 8 }, (_, i) => [16 + i, "a", "paid"])));
+    w.flopscan.set(bad.address, withChannels(w, usual, rows(10, 30)));
+    assert.match((await run(w, args)).out, new RegExp(`^\\d+\\. ${host}-flop\\.a8journey\\.com`, "m"), host);
+  }
+});
+
+for (const says of ["opened without an offer of this miner, and its deposit of 0.464 FLOP does not cover its 6 answers (at least 9.48 FLOP). Nothing is charged: ",
+  "opened directly on the chain, without an offer signed by this miner, and its deposit of 0.464 FLOP is below this miner's price: at least 9.48 FLOP for 6 answers. Nothing was calculated and "]) test(`--turns: a refusal that names what a channel must hold is remembered for the operator's other miners too (${says.slice(7, 24)}…)`, async () => {
+  const w = longWorld({ connectError: new Error(`https://pc2-flop.a8journey.com/session/open → 400 {"error":"this channel was ${says}`) });
+  w.capacities.delete(GOOD.address);
+  w.flopscan.set(GOOD.address, () => ({ isActive: false, work: { recentSessions: [] } }));
+  for (const m of [PRICEY, FLAKY]) w.capacities.set(m.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 20000n, free: 30000n, fits: true });
+  const base = w.flopscan.get(THIRD.address);
+  for (const m of [PRICEY, FLAKY]) w.flopscan.set(m.address, base);
+  const { out } = await run(w, longArgs("--sessions", "2"));
+  assert.match(out, /kanal başına en az 9\.4800 FLOP istiyor/, out);
+  assert.match(out, /Bu miner oturum başına en az 9\.4800 FLOP istiyor; araç bunu 24 saat hatırlayacak\./);
+  assert.match(out, /Aynı işletmecinin öteki 1 miner'ı için de bu asgari tutar hatırlanacak\./);
+  assert.equal(w.longState.opened.length, 1, "the neighbour is not tried");
+});
+
+test("--turns: miners where sessions like ours get far go first, then the ones nobody tried, then the slow ones (23 December)", async () => {
+  // Same model, payment, capacity and record: all paid, but the turns at one of them take minutes and its sessions end early.
+  const w = longWorld();
+  const names = ["fast-01", "new-01", "slow-15", "slow-9"].map((name, i) => ({ name, address: new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri(`//KfaFar${i}`).address, endpoint: `https://${name}.example.org` }));
+  const [fast, fresh, slow, sibling] = names;
+  const usual = w.flopscan.get(GOOD.address);
+  for (const c of names) {
+    w.proofs.set(c.endpoint, () => ({ account: c.address }));
+    w.capacities.set(c.address, { block: w.chain.block, cap: 90000n, reserved: 0n, rate: 20000n, free: 90000n, fits: true });
+    w.flopscan.set(c.address, usual);
+  }
+  const p = {
+    turns: 3, perSession: 1n, maxPerSession: parseFlop("0.6"), remaining: parseFlop("5"), available: parseFlop("5"), maxTokens: 256,
+    promptChars: 100, catalog: new Map(), blockSeconds: 1.5,
+  };
+  Object.assign(deps, w.deps);
+  const { escrow, long } = (await evaluateMiners(w.api, [fresh], p)).ok[0];
+  assert.equal(long.typical, null);
+  const plan = Number(long.targetGn);
+  const with_ = (share) => () => {
+    const r = usual();
+    r.work.recentSessions.push(...Array.from({ length: 4 }, (_, i) => ({
+      paymentStatus: "PAID", status: "settled", escrow: String(escrow), aggregateGn: String(Math.round(plan * share)), agent: "a", capGflopsPerSec: 20000,
+      openedAt: w.clock.ms - (30 + i) * 60e3, updatedAt: w.clock.ms - (20 + i) * 60e3,
+    })));
+    return r;
+  };
+  w.flopscan.set(fast.address, with_(0.95));
+  w.flopscan.set(slow.address, with_(0.2));
+  const look = await evaluateMiners(w.api, [slow, sibling, fresh, fast], p);
+  assert.deepEqual(look.ok.map((c) => c.address), [fast.address, fresh.address, ...look.ok.slice(2).map((c) => c.address)]);
+  const tier = new Map(look.ok.map((c) => [c.address, c.rank.tier]));
+  // slow-9 has no such sessions of its own: its operator's slow-15 speaks for it. Neither comes near the leaders.
+  assert.ok(Math.abs(tier.get(sibling.address) - tier.get(slow.address)) <= 1, JSON.stringify([...tier.values()]));
+  assert.ok(tier.get(fast.address) - tier.get(fresh.address) >= 3, JSON.stringify([...tier.values()]));
+  assert.ok(tier.get(fresh.address) - tier.get(slow.address) >= 8, JSON.stringify([...tier.values()]));
+  // It is known at the next, shorter look too, where only the sibling is asked.
+  const again = await evaluateMiners(w.api, [sibling, fresh], { ...p, known: look.known });
+  assert.deepEqual(again.ok.map((c) => c.address), [fresh.address, sibling.address]);
+});
+
+// ---------- a dropped connection while nobody waits for a read ----------
+
+test("spend: the connection drops while the block times are read: the run goes on (23 December)", async () => {
+  const w = longWorld();
+  const at = w.api.at;
+  const dropped = () => Object.assign(new Error("disconnected from wss://testnet.flop.network: 1006:: Abnormal Closure"));
+  // As it was: the first block's time is on its way when the connection drops, and the second block cannot be read.
+  w.api.at = async (hash) => {
+    if (hash === `0xblock${w.chain.block - 600n}`) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      throw dropped();
+    }
+    const view = await at(hash);
+    return { ...view, query: { ...view.query, timestamp: { now: () => new Promise((_, reject) => setTimeout(() => reject(dropped()), 5)) } } };
+  };
+  const asked = [];
+  w.deps.confirm = async (question) => {
+    asked.push(question);
+    await new Promise((resolve) => setTimeout(resolve, 20)); // the person reads it; an unhandled failure would end the run here
+    return true;
+  };
+  const { code, out } = await run(w, longArgs().filter((a) => a !== "--yes"));
+  assert.equal(code, 0, out);
+  assert.match(asked[0], /^Plan: çok turlu oturumlar/);
+  assert.match(out, /\[1\] Tamam ✓/);
+});
+
+test("a failure nobody waits for does not end a run: said in one line, or not at all when the connection dropped", async () => {
+  const w = longWorld();
+  const before = process.listeners("unhandledRejection");
+  let guards = [];
+  w.deps.confirm = async () => {
+    guards = process.listeners("unhandledRejection").filter((l) => before.includes(l) === false);
+    assert.equal(guards.length, 1);
+    guards[0](new Error("disconnected from wss://testnet.flop.network: 1006:: Abnormal Closure"));
+    guards[0](new TypeError("x is not a\n function"));
+    guards[0](undefined);
+    return true;
+  };
+  const { code, out } = await run(w, longArgs().filter((a) => a !== "--yes"));
+  assert.equal(code, 0, out);
+  assert.equal(out.split("\n").filter((l) => l.includes("Arka planda beklenmeyen bir hata oldu")).join("|"),
+    "     (Arka planda beklenmeyen bir hata oldu, araç çalışmaya devam ediyor: x is not a function)|     (Arka planda beklenmeyen bir hata oldu, araç çalışmaya devam ediyor: undefined)");
+  assert.deepEqual(process.listeners("unhandledRejection"), before, "the guard is gone when the command ends");
+});
+
+// ---------- sessions side by side (--parallel) ----------
+
+/** Five usable miners, GOOD and SECOND on one server, and time that passes only when every session waits. */
+function parallelWorld(long = {}) {
+  const w = longWorld({ sideBySide: true, ...long });
+  const record = w.flopscan.get(GOOD.address);
+  for (const { address } of [GOOD, SECOND, PRICEY, DEAD, FLAKY]) {
+    w.flopscan.set(address, record);
+    w.capacities.set(address, { block: w.chain.block, cap: 90000n, reserved: 0n, rate: 20000n, free: 90000n, fits: true });
+  }
+  w.chain.balance = parseFlop("20");
+  return w;
+}
+const parallelArgs = (...more) => ["spend", "--keystore", keystore, "--yes", "--no-github", "--turns", "3", "--sessions", "5", "--parallel", "3", "--budget", "10", "--max-per-session", "0.6", ...more];
+/** The sessions whose channel was open at `ms`. */
+const openAt = (w, ms) => w.longState.sessions.filter((x) => x.openedMs <= ms && ms < x.closedMs);
+
+test("--parallel: sessions run side by side, each on its own miner and server; all are closed and paid", async () => {
+  const w = parallelWorld();
+  const start = w.chain.balance;
+  const { code, out } = await run(w, parallelArgs());
+  assert.equal(code, 0, out);
+  assert.match(out, /Aynı anda en çok 3 oturum sürecek, her biri ayrı bir miner'da\./);
+  const { sessions, states } = w.longState;
+  assert.equal(sessions.length, 5, out);
+  const together = sessions.map((x) => openAt(w, x.openedMs));
+  assert.equal(Math.max(...together.map((x) => x.length)), 3, "three at once, never more");
+  for (const some of together) {
+    assert.equal(new Set(some.map((x) => x.cfg.miner)).size, some.length, "each on its own miner");
+    const both = some.filter((x) => [GOOD.address, SECOND.address].includes(x.cfg.miner));
+    assert.ok(both.length <= 1, "never two on one server at once");
+  }
+  // Much less time than one after another.
+  const length = sessions.reduce((sum, x) => sum + x.closedMs - x.openedMs, 0);
+  const whole = Math.max(...sessions.map((x) => x.closedMs)) - sessions[0].openedMs;
+  assert.ok(whole < length * 0.6, `${whole} of ${length} ms`);
+  // The SDK's journal never took a running session's channel for one left behind, and its lock is given back at the end.
+  assert.ok(states.every(([, state]) => state !== "orphaned"), JSON.stringify(states));
+  assert.deepEqual([...w.longState.journal.records.values()].map((r) => r.state), Array(5).fill("closed"));
+  assert.equal(w.longState.lockedBy, undefined);
+  // Five different tasks, the first five of the wallet's list.
+  const j = journalOf();
+  assert.deepEqual(j.channels.map((c) => c.status), Array(5).fill("settled"));
+  assert.deepEqual(j.channels.flatMap((c) => c.tasks).sort(), [0, 1, 2, 3, 4].map((i) => taskOf(i).id).sort());
+  assert.equal(j.tasksSent, 5);
+  // Every line of a session says whose it is.
+  for (const n of [1, 2, 3, 4, 5]) {
+    assert.match(out, new RegExp(`^\\[${n}\\] +Kanal açılıyor; ilk kısa soru gönderiliyor`, "m"));
+    assert.match(out, new RegExp(`^\\[${n}\\] +3\\. tur ✓`, "m"));
+    assert.match(out, new RegExp(`^\\[${n}\\] Tamam ✓ çok turlu oturum kapandı`, "m"));
+  }
+  assert.doesNotMatch(out, /^ {5}\d+\. tur/m);
+  assert.doesNotMatch(out, /Yeni oturum açılmayacak/);
+  const paid = sessions.reduce((sum, x) => sum + x.escrow, 0n);
+  assert.equal(w.chain.balance, start - paid - 5n * OPEN_FEE);
+  assert.match(out, /Özet: 5 oturum tamam, 0 olmadı\./);
+  assert.ok(out.includes(`Ağ ücretleri: ~0.0420 FLOP`), out);
+  const gn = sessions.reduce((sum, x) => sum + x.agg, 0n);
+  assert.ok(out.includes(`İşlenen hesaplama: ${gn} G_n`), out);
+});
+
+test("--parallel: what the running sessions hold counts against the budget", async () => {
+  const w = parallelWorld();
+  const { code, out } = await run(w, parallelArgs("--budget", "1"));
+  assert.equal(code, 0, out);
+  const { sessions } = w.longState;
+  assert.equal(sessions.length, 2, out);
+  assert.equal(openAt(w, sessions[1].openedMs).length, 2, "side by side");
+  assert.ok(sessions[0].escrow * 3n > parseFlop("1"), "a third would not have fitted");
+  assert.match(out, /Bütçe doldu: 0\.\d{4} \/ 1\.0000 FLOP\./);
+  assert.match(out, /Özet: 2 oturum tamam, 0 olmadı\./);
+});
+
+test("--parallel: one session's failure leaves the others alone and frees its part of the budget", async () => {
+  const w = parallelWorld({ failNth: { 0: 1 } });
+  const { code, out } = await run(w, parallelArgs("--sessions", "3", "--budget", "1"));
+  assert.equal(code, 0, out);
+  const { sessions, states } = w.longState;
+  assert.equal(sessions.length, 3, out);
+  assert.match(out, /^\[1\] +1\. tur olmadı: miner stream ended/m);
+  assert.match(out, /Özet: 2 oturum tamam, 1 olmadı\./);
+  assert.deepEqual(journalOf().channels.map((c) => c.status), ["failed", "settled", "settled"]);
+  assert.ok(sessions.slice(1).every((x) => x.cfg.miner !== sessions[0].cfg.miner), "the failed one's miner sits out");
+  const lost = sessions[0].gone ?? w.longState.opened[0].channel;
+  assert.ok(states.every(([channel, state]) => state !== "orphaned" || channel === lost), "only the failed one is left for its refund");
+  // Its task was not sent, so the next session took it.
+  assert.deepEqual(journalOf().channels.flatMap((c) => c.tasks ?? []).sort(), [0, 1].map((i) => taskOf(i).id).sort());
+});
+
+test("--parallel: two failures in a row open no new session; the one still running is finished and paid", async () => {
+  const w = parallelWorld({ failNth: { 0: 1, 1: 1 } });
+  const { code, out } = await run(w, parallelArgs());
+  assert.equal(code, 0, out);
+  assert.equal(w.longState.sessions.length, 3, out);
+  assert.equal((out.match(/Üst üste 2 oturum olmadı/g) ?? []).length, 1, out);
+  assert.match(out, /Yeni oturum açılmayacak; süren 1 oturum bitirilip ödeniyor/);
+  assert.match(out, /^\[3\] Tamam ✓/m);
+  assert.match(out, /Özet: 1 oturum tamam, 2 olmadı\./);
+});
+
+test("--parallel: one Ctrl+C ends every running session after its turn, closed and paid", async () => {
+  const w = parallelWorld({ stopAt: 1, stopNth: 2 }); // while the third one's table is being answered
+  const { code, out } = await run(w, parallelArgs());
+  assert.equal(code, 0, out);
+  const { sessions } = w.longState;
+  assert.equal(sessions.length, 3, out);
+  assert.match(out, /Durduruluyor: süren 3 oturumun her biri, turu bitince kapatılacak/);
+  assert.equal(process.listenerCount("SIGINT"), 0);
+  assert.deepEqual(journalOf().channels.map((c) => c.status), Array(3).fill("settled"));
+  assert.equal(sessions[2].verified, 2, "the running turn, then no other");
+  assert.match(out, /Özet: 3 oturum tamam, 0 olmadı\./);
+});
+
+test("Ctrl+C right before a channel opens: nothing is sent or paid, alone or side by side", async () => {
+  const alone = longWorld({ stopAtOpen: 0 });
+  const start = alone.chain.balance;
+  const one = await run(alone, longArgs("--sessions", "3"));
+  assert.equal(one.code, 0, one.out);
+  assert.equal(alone.longState.opened.length, 0, one.out);
+  assert.equal(alone.chain.balance, start);
+  assert.match(one.out, /Durdurma istendi; yeni tur yok/);
+  assert.match(one.out, /Özet: 0 oturum tamam, 0 olmadı/);
+  assert.equal(existsSync(join(home, `journal-${agent.address}.json`)), false, "nothing to journal");
+  assert.equal(alone.longState.lockedBy, undefined);
+  freshHome();
+  const w = parallelWorld({ stopAtOpen: 1 });
+  const { code, out } = await run(w, parallelArgs());
+  assert.equal(code, 0, out);
+  assert.equal(w.longState.opened.length, 1, out);
+  assert.match(out, /^\[2\] +Durdurma istendi; yeni tur yok/m);
+  assert.deepEqual(journalOf().channels.map((c) => c.status), ["settled"]);
+  assert.match(out, /Özet: 1 oturum tamam, 0 olmadı/);
+});
+
+test("--parallel: an error while the next session is looked for is shown after the running ones are paid", async () => {
+  const w = parallelWorld();
+  const account = w.api.query.system.account;
+  let broken = false;
+  w.api.query.system.account = async (...a) => {
+    if (w.longState.opened.length === 2 && broken === false) {
+      broken = true;
+      throw new Error("state is not available");
+    }
+    return account(...a);
+  };
+  const { code, out } = await run(w, parallelArgs());
+  assert.equal(code, 1, out);
+  assert.equal(w.longState.sessions.length, 2);
+  assert.match(out, /Yeni oturum açılmayacak; süren 2 oturum bitirilip ödeniyor/);
+  assert.deepEqual(journalOf().channels.map((c) => c.status), ["settled", "settled"]);
+  assert.match(out, /state is not available/);
+  assert.equal(w.longState.lockedBy, undefined);
+});
+
+test("--parallel: a session whose open failed is replaced at once while the others run", async () => {
+  let opens = 0;
+  const w = parallelWorld({ openTxFails: () => (opens++ === 1 ? new Error("computeChannel.MinerCapacityFullyReserved: D-0542") : null) });
+  const { code, out } = await run(w, parallelArgs("--sessions", "3"));
+  assert.equal(code, 0, out);
+  assert.match(out, /^\[2\] +Kanal açılamadı \(computeChannel\.MinerCapacityFullyReserved: D-0542\)/m);
+  assert.equal((out.match(/^\[2\] \S+ · qwen/gm) ?? []).length, 2, "the same number goes to the next miner");
+  assert.match(out, /Özet: 3 oturum tamam, 0 olmadı\./);
+  assert.ok(out.includes("Ağ ücretleri: ~0.0336 FLOP"), "four opens' fees");
+});
+
+test("--parallel: a session that has closed its channel and still reads the chain is not disturbed by the next one's start", async () => {
+  const w = parallelWorld({ slowReadMs: 30 * 60e3 });
+  const { code, out } = await run(w, parallelArgs("--parallel", "2", "--sessions", "4"));
+  assert.equal(code, 0, out);
+  const { sessions } = w.longState;
+  const closed = Math.min(...sessions.map((x) => x.closedMs));
+  assert.ok(sessions[2].openedMs > closed && sessions[2].openedMs < closed + 30 * 60e3, "the third opened meanwhile");
+  assert.doesNotMatch(out, /doğrulanamadı/);
+  assert.match(out, /Özet: 4 oturum tamam, 0 olmadı/);
+});
+
+test("--parallel: a grant that arrives meanwhile is told from the network fees", async () => {
+  const w = parallelWorld();
+  const priced = () => ({ paymentInfo: async () => ({ partialFee: OPEN_FEE }) });
+  w.api.tx = { computeChannel: { openChannel: priced, forceOpen: priced, timeout: priced, expireForceOpen: priced } };
+  const account = w.api.query.system.account;
+  let came = false;
+  w.api.query.system.account = async (...a) => {
+    if (w.longState.opened.length === 2 && came === false) {
+      came = true;
+      w.chain.balance += parseFlop("15.4");
+    }
+    return account(...a);
+  };
+  const { code, out } = await run(w, parallelArgs("--sessions", "3"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Özet: 3 oturum tamam, 0 olmadı\. .*Ağ ücretleri: ~0\.0252 FLOP/);
+  assert.match(out, /Bu arada cüzdana ~15\.4000 FLOP geldi/);
+});
+
+test("--parallel: the sessions that start together share one look at the miners; the later ones look again", async () => {
+  const w = parallelWorld({ busyMs: [20000, 140000, 140000, 140000] });
+  const read = w.deps.sdk.computeChannel.readMinerCapacity;
+  const looks = new Map(); // the finalized block each look's reads were made at → how many
+  w.deps.sdk = { ...w.deps.sdk, computeChannel: { ...w.deps.sdk.computeChannel, readMinerCapacity: async (api, miner, hash) => {
+    assert.ok(hash, "every read names its block");
+    if (hash === "0xhead") looks.set(w.clock.ms, (looks.get(w.clock.ms) ?? 0) + 1);
+    return read(api, miner, hash);
+  } } };
+  const { code, out } = await run(w, parallelArgs());
+  assert.equal(code, 0, out);
+  const lines = out.split("\n");
+  const at = (re) => lines.map((l, i) => (re.test(l) ? i : -1)).filter((i) => i >= 0);
+  const scans = at(/^\d+ miner kontrol ediliyor/);
+  assert.equal(scans.length, 2, "one look for the first three, one for the two that start when those end");
+  const start = (n) => at(new RegExp(`^\\[${n}\\] \\S+ · qwen`))[0];
+  assert.ok(scans[0] < start(1) && start(3) < scans[1] && scans[1] < start(4) && start(4) < start(5), out);
+  assert.equal(looks.size, 2);
+  // The three went to three different miners all the same.
+  assert.equal(new Set(w.longState.sessions.slice(0, 3).map((x) => x.cfg.miner)).size, 3);
+});
+
+test("--parallel: when the shared look's miners have all filled up meanwhile, the miners are looked at again", async () => {
+  const w = parallelWorld();
+  const read = w.deps.sdk.computeChannel.readMinerCapacity;
+  const full = { ...FULL(w), rate: 20000n };
+  w.deps.sdk = { ...w.deps.sdk, computeChannel: { ...w.deps.sdk.computeChannel, readMinerCapacity: async (api, miner, hash) => {
+    // Once the first channel is open every other miner is full, but for the one that was full before.
+    const late = w.longState.opened.length > 0;
+    return (miner === DEAD.address) === late ? read(api, miner, hash) : full;
+  } } };
+  const { code, out } = await run(w, parallelArgs("--sessions", "2"));
+  assert.equal(code, 0, out);
+  assert.equal((out.match(/miner kontrol ediliyor/g) ?? []).length, 2, out);
+  assert.ok((out.match(/kanal açılmadan doldu/g) ?? []).length >= 2, "the shared look's miners were asked for their places first");
+  assert.equal(w.longState.sessions[1].cfg.miner, DEAD.address, out);
+  assert.doesNotMatch(out, /Uygun miner yok/, "at once, not after a wait");
+  assert.match(out, /Özet: 2 oturum tamam, 0 olmadı\./);
+});
+
+test("--parallel: a look at the miners is shared for five minutes, not longer", async () => {
+  const looks = async (firstMs) => { // the first session's turns take this long; the second one is still running when the third starts
+    const w = parallelWorld({ busyMs: (nth) => (nth === 0 ? firstMs : nth === 1 ? 120000 : 20000) });
+    const { code, out } = await run(w, parallelArgs("--parallel", "2", "--sessions", "3"));
+    assert.equal(code, 0, out);
+    const [first, second, last] = w.longState.sessions;
+    assert.ok(first.closedMs < last.openedMs && last.openedMs < second.closedMs, "the third one starts beside the second");
+    return [(out.match(/miner kontrol ediliyor/g) ?? []).length, last.openedMs - first.openedMs];
+  };
+  const [early, earlyMs] = await looks(20000);
+  const [late, lateMs] = await looks(100000);
+  assert.ok(earlyMs < 5 * 60e3 && lateMs > 5 * 60e3, `${earlyMs} ${lateMs}`);
+  assert.deepEqual([early, late], [1, 2]);
+});
+
+test("--parallel: chain reads the busy node turns away are asked again; the running sessions go on and are paid", async () => {
+  const w = parallelWorld();
+  const make = w.deps.sdk.computeChannel.createLongSessionRuntime;
+  let turnedAway = 0;
+  w.deps.sdk = { ...w.deps.sdk, computeChannel: { ...w.deps.sdk.computeChannel, createLongSessionRuntime: async (cfg) => {
+    const rt = await make(cfg);
+    const channel = rt.channel;
+    let n = 0;
+    rt.channel = async (id) => {
+      if (++n % 3 === 0) {
+        turnedAway++;
+        throw new Error(NODE_IS_BUSY);
+      }
+      return channel.call(rt, id);
+    };
+    return rt;
+  } } };
+  const { code, out } = await run(w, parallelArgs("--sessions", "3"));
+  assert.equal(code, 0, out);
+  assert.ok(turnedAway > 10, `${turnedAway}`);
+  assert.match(out, /Özet: 3 oturum tamam, 0 olmadı\./);
+});
+
+test("--parallel: 1 to 5, and only with --turns", async () => {
+  for (const value of ["0", "6", "x", "2.5"]) {
+    const { code, out } = await run(longWorld(), longArgs("--parallel", value));
+    assert.equal(code, 1, out);
+    assert.match(out, new RegExp(`--parallel için 1 ile 5 arasında bir tam sayı yazın \\(yazılan: ${value.replace(".", "\\.")}\\)`));
+  }
+  const plain = await run(world(), ["spend", "--keystore", keystore, "--yes", "--no-github", "--parallel", "2"]);
+  assert.equal(plain.code, 1, plain.out);
+  assert.match(plain.out, /--parallel yalnız çok turlu oturumlarla çalışır: komuta --turns 12 de ekle\./);
+  const one = await run(world(), ["spend", "--keystore", keystore, "--yes", "--no-github", "--parallel", "1", "--sessions", "1"]);
+  assert.equal(one.code, 0, one.out);
+  assert.doesNotMatch(one.out, /Aynı anda en çok/);
+});
+
+// ---------- looking at the miners again (0.1.27) ----------
+
+/** Fourteen of the 22 miners in miners.json can serve, all about as good as each other; the other eight were not paid lately. */
+function wideWorld(long = {}) {
+  const w = longWorld(long);
+  const { miners: list } = JSON.parse(readFileSync(new URL("../miners.json", import.meta.url), "utf8"));
+  assert.equal(list.length, 22);
+  w.able = list.slice(0, 14);
+  const [good, idle] = [w.flopscan.get(GOOD.address), w.flopscan.get(DEAD.address)];
+  list.forEach((c, i) => {
+    w.flopscan.set(c.address, i < 14 ? good : idle);
+    w.proofs.set(c.endpoint, () => ({ account: c.address }));
+    w.capacities.set(c.address, { block: w.chain.block, cap: 90000n, reserved: 0n, rate: 20000n, free: 90000n, fits: true });
+  });
+  w.good = good;
+  w.idle = idle;
+  w.rest = list.slice(14);
+  w.chain.balance = parseFlop("20");
+  return w;
+}
+const looksOf = (out) => [...out.matchAll(/^(?:(\d+) miner kontrol ediliyor|Son taramanın en iyi (\d+) miner'ı yeniden)/gm)].map((m) => (m[1] ? Number(m[1]) : -Number(m[2])));
+/** Calls `then(n)` once after each of the first sessions, when its channel has been closed. */
+function afterEach(w, then) {
+  const { sleep } = w.deps;
+  let done = 0;
+  w.deps.sleep = async (ms) => {
+    if (w.longState.closes.length > done) then(++done);
+    return sleep(ms);
+  };
+}
+const afterFirst = (w, then) => afterEach(w, (n) => { if (n === 1) then(); });
+
+test("--turns: after one look at all the miners the next sessions look again only at its best ones", async () => {
+  const w = wideWorld();
+  const seen = [];
+  afterFirst(w, () => seen.push(w.net.probes.length));
+  const { code, out } = await run(w, longArgs("--sessions", "3", "--budget", "3"));
+  assert.equal(code, 0, out);
+  assert.deepEqual(looksOf(out), [22, -14, -14], out);
+  assert.deepEqual([seen[0], w.net.probes.length], [22, 22 + 14 + 14]);
+  const able = new Set(w.able.map((c) => c.endpoint));
+  assert.ok(w.net.probes.slice(22).every((x) => able.has(x)));
+  assert.match(out, /Özet: 3 oturum tamam, 0 olmadı\./);
+});
+
+test("--turns: all the miners are looked at again after 90 minutes, however many short looks there were", async () => {
+  for (const [gaps, looks] of [[[60, 0], [22, -14, -14]], [[91, 0], [22, 22, -14]], [[45, 45], [22, -14, 22]]]) {
+    freshHome();
+    const w = wideWorld();
+    afterEach(w, (n) => { w.clock.ms += (gaps[n - 1] ?? 0) * 60e3; });
+    const { code, out } = await run(w, longArgs("--sessions", "3", "--budget", "3"));
+    assert.equal(code, 0, out);
+    assert.deepEqual(looksOf(out), looks, out);
+  }
+});
+
+test("--turns: a short look asks at most forty miners, the best ones first", async () => {
+  const w = wideWorld();
+  w.net.directory = Array.from({ length: 60 }, (_, i) => {
+    const c = { address: new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri(`//KfaMany${i}`).address, endpoint: `https://node${String.fromCharCode(97 + (i % 26))}${i}.example${i}.org` };
+    w.flopscan.set(c.address, w.good);
+    w.proofs.set(c.endpoint, () => ({ account: c.address }));
+    // The last twenty are slower, so they come last in the list.
+    w.capacities.set(c.address, { block: w.chain.block, cap: 90000n, reserved: 0n, rate: i < 40 ? 20000n : 9000n, free: 90000n, fits: true });
+    return { miner: c.address, endpoint: c.endpoint, ready: true, model: "qwen/qwen3-14b" };
+  });
+  const lists = [];
+  w.deps.spread = (list) => {
+    lists.push(list.map((c) => c.address));
+    return list;
+  };
+  const args = longArgs("--sessions", "2", "--budget", "2").filter((x) => x !== "--no-github");
+  const { code, out } = await run(w, args);
+  assert.equal(code, 0, out);
+  assert.deepEqual(looksOf(out), [82, -40], out);
+  assert.equal(lists[0].length, 74);
+  assert.deepEqual([...lists[1]].sort(), lists[0].slice(0, 40).sort());
+});
+
+test("--turns: a short look goes by what the whole look saw at the operator's other miners", async () => {
+  const w = wideWorld();
+  // pc1 took five channels like ours back; pc2, the operator's other miner, still served its own then.
+  w.flopscan.set(FLAKY.address, withChannels(w, w.idle, Array.from({ length: 5 }, (_, i) => [30 + i, i % 2 ? "a" : "b", "lost"])));
+  w.flopscan.set(PRICEY.address, withChannels(w, w.good, [[16, "a", "paid"], [17, "b", "paid"], [18, "a", "paid"], [19, "b", "paid"], [21, "a", "paid"]]));
+  const listed = [];
+  w.deps.spread = (list) => { // pc2 last at the first look, first from then on
+    const [pc2, others] = [list.filter((c) => c.address === PRICEY.address), list.filter((c) => c.address !== PRICEY.address)];
+    listed.push(pc2.length);
+    return listed.length === 1 ? [...others, ...pc2] : [...pc2, ...others];
+  };
+  // By the second session pc2 has taken two back as well: too few by themselves.
+  const later = [[6, "a", "lost"], [16, "b", "paid"], [17, "a", "paid"], [18, "b", "lost"], [19, "a", "paid"]];
+  afterFirst(w, () => w.flopscan.set(PRICEY.address, withChannels(w, w.good, later)));
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2"));
+  assert.equal(code, 0, out);
+  assert.deepEqual(looksOf(out), [22, -13], out);
+  assert.deepEqual(listed, [1, 0], "with pc1's channels it is seven of the operator's last ten");
+  assert.notEqual(w.longState.sessions[1].cfg.miner, PRICEY.address);
+});
+
+test("--turns: when hardly any of the best miners can still serve, all are looked at again", async () => {
+  const w = wideWorld();
+  afterFirst(w, () => {
+    for (const c of w.able.slice(2)) w.capacities.set(c.address, { ...FULL(w), rate: 20000n }); // two are left
+    for (const c of w.rest) w.flopscan.set(c.address, w.good);
+  });
+  const lists = [];
+  w.deps.spread = (list) => {
+    lists.push(list.length);
+    return list;
+  };
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2"));
+  assert.equal(code, 0, out);
+  assert.deepEqual(looksOf(out), [22, -14, 22], out);
+  assert.deepEqual(lists, [14, 2 + 8], "the session is taken from the whole look's miners");
+  assert.match(out, /Özet: 2 oturum tamam, 0 olmadı\./);
+});
+
+test("--turns: with fewer than ten good miners every session looks at all of them", async () => {
+  const w = wideWorld();
+  for (const c of w.able.slice(9)) w.flopscan.set(c.address, w.idle);
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2"));
+  assert.equal(code, 0, out);
+  assert.deepEqual(looksOf(out), [22, 22], out);
+});
+
+test("--turns: the best miners all full right before the open: all the miners are looked at, at once", async () => {
+  const w = wideWorld();
+  const read = w.deps.sdk.computeChannel.readMinerCapacity;
+  const able = new Set(w.able.map((c) => c.address));
+  let late = false;
+  let asked = 0;
+  afterFirst(w, () => {
+    late = true;
+    for (const c of w.rest) w.flopscan.set(c.address, w.good);
+  });
+  w.deps.sdk = { ...w.deps.sdk, computeChannel: { ...w.deps.sdk.computeChannel, readMinerCapacity: async (api, miner, hash) => {
+    // Free when the short look reads them, full at the check before the open and from then on.
+    const full = late && able.has(miner) && ++asked > 14;
+    return full ? { ...FULL(w), rate: 20000n } : read(api, miner, hash);
+  } } };
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2"));
+  assert.equal(code, 0, out);
+  assert.deepEqual(looksOf(out), [22, -14, 22], out);
+  assert.equal((out.match(/kanal açılmadan doldu/g) ?? []).length, 14, out);
+  assert.doesNotMatch(out, /Uygun miner yok/);
+  assert.ok(w.rest.some((c) => c.address === w.longState.sessions[1].cfg.miner), out);
+});
+
+test("--parallel: a session that starts later beside others looks again only at the best miners not in use", async () => {
+  const w = wideWorld({ sideBySide: true, busyMs: (nth) => (nth === 0 ? 100000 : nth === 1 ? 120000 : 20000) });
+  const { code, out } = await run(w, longArgs("--parallel", "2", "--sessions", "3", "--budget", "3"));
+  assert.equal(code, 0, out);
+  const [first, second, last] = w.longState.sessions;
+  assert.ok(first.closedMs < last.openedMs && last.openedMs < second.closedMs, "the third one starts beside the second");
+  const [all, again, ...more] = looksOf(out);
+  assert.deepEqual([all, more], [22, []], out);
+  assert.ok(again === -13 || again === -12, `${again}: without the one in use (and its neighbour on the same server)`);
+  assert.notEqual(last.cfg.miner, second.cfg.miner);
+});
+
+test("spend takes equally good miners in the order deps.spread gives, at every look; the list of `miners` keeps its own", async () => {
+  const w = wideWorld();
+  const lists = [];
+  w.deps.spread = (list) => {
+    lists.push(list.map((c) => c.address));
+    return [...list].reverse();
+  };
+  const listed = await run(w, ["miners", "--no-github", "--turns", "3", "--max-per-session", "0.6"]);
+  assert.equal(listed.code, 0, listed.out);
+  assert.equal(lists.length, 0);
+  const { code, out } = await run(w, longArgs("--sessions", "2", "--budget", "2"));
+  assert.equal(code, 0, out);
+  assert.deepEqual(lists.map((x) => x.length), [14, 14]);
+  assert.deepEqual(w.longState.sessions.map((x) => x.cfg.miner), lists.map((x) => x.at(-1)));
+  // As it comes: the same miners, the leaders shuffled.
+  const list = lists[0].map((address) => ({ address, rank: { roomy: 1, tier: 3 }, long: { turns: 3 } }));
+  const spread = original.spread(list);
+  assert.deepEqual(new Set(spread), new Set(list));
+  assert.equal(spread.length, 14);
+});
+
+test("a short look still counts the channels that the operator's other miners turned away", async () => {
+  // Three miners of one operator; the look asks only the first again.
+  const w = longWorld();
+  const names = [1, 2, 3].map((i) => ({ address: new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri(`//KfaFleet${i}`).address, endpoint: `https://gc-0${i}.example.org` }));
+  const [one, two, three] = names;
+  for (const c of names) {
+    w.flopscan.set(c.address, w.flopscan.get(GOOD.address));
+    w.proofs.set(c.endpoint, () => ({ account: c.address }));
+    w.capacities.set(c.address, { block: w.chain.block, cap: 90000n, reserved: 0n, rate: 20000n, free: 90000n, fits: true });
+  }
+  const p = {
+    turns: 3, perSession: 1n, maxPerSession: parseFlop("0.6"), remaining: parseFlop("5"), available: parseFlop("5"), maxTokens: 256,
+    promptChars: 100, catalog: new Map(), blockSeconds: 1.5,
+  };
+  Object.assign(deps, w.deps);
+  const alone = await evaluateMiners(w.api, [one], p);
+  assert.deepEqual(alone.ok.map((c) => c.address), [one.address]);
+  const { escrow } = alone.ok[0];
+  const gone = (n) => Array.from({ length: n }, (_, i) => ({ at: w.clock.ms - (i + 1) * 60e3, escrow, agent: "served", end: "dropped" }));
+  const paid = { at: w.clock.ms - 3600e3, escrow, agent: "served", end: "paid" };
+  const known = new Map([[two.address, { endpoint: two.endpoint, ends: [...gone(4), paid], done: [] }], [three.address, { endpoint: three.endpoint, ends: gone(3), done: [] }]]);
+  const again = await evaluateMiners(w.api, [one], { ...p, known });
+  assert.deepEqual(again.ok, []);
+  assert.equal(again.skipped[0].reason, "fleet_away:7/8");
+  // What it learned goes on to the next look, the ones not asked included.
+  assert.deepEqual([...again.known.keys()].sort(), names.map((c) => c.address).sort());
+  assert.equal(known.has(one.address), false, "the earlier look's records are not written to");
 });
