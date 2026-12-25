@@ -12,18 +12,18 @@ import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { Keyring } from "@polkadot/keyring";
-import { cryptoWaitReady, decodeAddress } from "@polkadot/util-crypto";
+import { cryptoWaitReady, decodeAddress, blake2AsHex } from "@polkadot/util-crypto";
 import { hexToU8a, u8aToHex } from "@polkadot/util";
 import * as sdk from "@flop-labs/sdk";
 import {
   TESTNET_GENESIS, PROMPTS, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
   summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
-  parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, claimFetch, newerVersion, multiplierText,
+  parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, claimFetch, receiptAnswerCount, deadReceiptMinutes, newerVersion, multiplierText,
   LONG_BRIEF, LONG_FIRST_BRIEF, LONG_NO_ANSWER, planLongSession, attentionPerMillion, turnGnEstimate, turnMessages, historyText, identityFromWire, valueTier, longSessionOutlook, servedAgents, spreadLeaders, endsLikeOurs, turnedAway, typicalGn, expectedGn,
 } from "./lib.mjs";
 import { taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "./tasks.mjs";
 
-export const VERSION = "0.1.27";
+export const VERSION = "0.1.28";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 // Community WebSocket endpoints, tried in this order only when the official one does not connect and no --rpc was
 // given (the official one dropped about a third of its connections from 20 December). The SDK refuses any chain but
@@ -72,6 +72,89 @@ const MAX_FEE_CEILING = 100;
 const FIXED = 10n ** 18n; // FixedU128 scale of the fee multiplier
 // FLOP's SDK opens no new session above 50x by default; we do not recommend spending above it either.
 const RECOMMENDED_FEE_CEILING_RAW = 50n * FIXED;
+// The tip the tool adds to a channel open. When the network is busy its blocks fill with tipped transactions and one
+// without a tip waits out its two minutes in the pool: on 24 December 2,859 of the 2,860 transactions in 14 blocks
+// carried a tip, and nine of our eleven untipped opens never got into a block; three tipped ones were final within a
+// minute. How much it takes is no auction: a transaction's priority is (tip + 1) × how many of its kind fit a block,
+// kept in 64 bits, so it stops growing at 2^64. A plain channel open (397 fit) is there with 0.047 FLOP; the lowest
+// tips that got into blocks that day sat right at the line of their own kind (0.054 for the miners' evidence, 0.108
+// for a settlement), and the opens waiting in the pool carried the same tips as the ones that got in. Above the line a
+// tip buys nothing more. So the default is twice the line,
+// and more is the user's to say with --tip (ENOUGH_TIP: from here on the tool does not suggest a higher one).
+const DEFAULT_TIP = "0.1";
+const ENOUGH_TIP = "0.05";
+const MAX_TIP = "1";
+// A refund gets at most this, whatever --tip says: one that does not get into a block costs nothing and goes out
+// again in the next run, and a large tip would make the refund of a small channel never worth sending.
+const REFUND_TIP = "0.1";
+let txTipRaw = 0n; // this run's tip on a channel open, from --tip
+const refundTip = () => minBig(txTipRaw, parseFlop(REFUND_TIP));
+const shortFlop = (raw) => formatFlop(raw, 2).replace(/\.?0+$/, "");
+/** The tip to name when opens do not get into a block and the run's is under what it takes; null when it is enough. */
+const moreTip = () => (txTipRaw < parseFlop(ENOUGH_TIP) ? DEFAULT_TIP : null);
+
+/** --tip: the FLOP added as a tip to a channel open; 0 turns tips off. */
+function tipOption(opts, t) {
+  const value = opts.tip ?? DEFAULT_TIP;
+  try {
+    if (typeof value !== "string") throw new Error("--tip without an amount");
+    const raw = parseFlop(value, "--tip");
+    if (raw > parseFlop(MAX_TIP)) throw new Error("--tip above the most the tool adds");
+    return raw;
+  } catch {
+    throw new Error(t("badTip", { value: String(value), max: MAX_TIP }));
+  }
+}
+
+/**
+ * The api the SDK builds this wallet's channel transactions from, with a tip on each of them (the run's tip on an open,
+ * unless `tip` says otherwise: an amount, or a function asked each time); without a tip, the api itself. The SDK signs a channel open with tx.signAsync(signer, { nonce, blockHash, era }) and sends the other
+ * calls with tx.signAndSend(signer, callback): the tip goes into those options, and nothing else is touched. The
+ * transaction itself is not wrapped (its hash is read from private state), it gets two methods of its own.
+ * FLOP's SDK (0.18.0) insists on a tipless open only in two modes the tool does not use: a browser's local delegate
+ * (prepareMortal, 32-block era) and wallet fee evidence (createJournalChainReader with walletEvidence).
+ */
+export function tippedApi(api, tip = () => txTipRaw, pallets = ["computeChannel"]) {
+  if (typeof tip !== "function" && (typeof tip !== "bigint" || tip <= 0n)) return api;
+  const now = typeof tip === "function" ? tip : () => tip;
+  const withTip = (tx) => {
+    if (tx === null || typeof tx !== "object" || typeof tx.signAsync !== "function") return tx;
+    const tipRaw = now(); // read when the transaction is built: a run may raise its tip between two opens
+    if (typeof tipRaw !== "bigint" || tipRaw <= 0n) return tx;
+    const signAsync = tx.signAsync.bind(tx);
+    tx.signAsync = (account, options) => signAsync(account, { ...(options ?? {}), tip: tipRaw });
+    if (typeof tx.signAndSend === "function") {
+      const signAndSend = tx.signAndSend.bind(tx);
+      tx.signAndSend = (account, first, second) => (typeof first === "function" || first === undefined || first === null
+        ? signAndSend(account, { tip: tipRaw }, first ?? undefined)
+        : signAndSend(account, { ...first, tip: tipRaw }, second));
+    }
+    return tx;
+  };
+  const section = (calls) => new Proxy(calls, {
+    get(target, method) {
+      const make = Reflect.get(target, method);
+      if (typeof make !== "function") return make;
+      // Still the chain's own function (its meta and call index stay within reach); only what it returns gets the tip.
+      return new Proxy(make, { apply: (fn, _self, args) => withTip(Reflect.apply(fn, target, args)) });
+    },
+  });
+  const calls = (tx) => new Proxy(tx, {
+    get(target, pallet) {
+      const own = Reflect.get(target, pallet);
+      return pallets.includes(pallet) && own !== null && typeof own === "object" ? section(own) : own;
+    },
+    apply: (fn, _self, args) => Reflect.apply(fn, api, args),
+  });
+  return new Proxy(api, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop);
+      if (prop === "tx") return value !== null && (typeof value === "object" || typeof value === "function") ? calls(value) : value;
+      // The api's own methods run on the api itself, and keep whatever hangs on them.
+      return typeof value === "function" ? new Proxy(value, { apply: (fn, _self, args) => Reflect.apply(fn, target, args) }) : value;
+    },
+  });
+}
 // A dropped connection to the public RPC: the provider reconnects by itself; chain reads wait this long for it.
 const RPC_RETRY_MS = 15 * 60e3;
 const RPC_RETRY_STEP_MS = 15000;
@@ -93,6 +176,14 @@ const GRANT_SEEN_RAW = parseFlop("1.9");
 // call; a claim still queued after that is asked again with the same signed request (same answer, never paid twice).
 const CLAIM_TIMEOUT_MS = 120000;
 const CLAIM_FOLLOW_MS = 5 * 60e3; // --retry-minutes: how long one claim is followed by its receipt before the next look around
+// A receipt the faucet answers with a bare HTTP 502, time after time, is taken for a claim it dropped unpaid.
+// flop.network/llms.txt lists 502 on the status read as transfer_failed (final, unpaid: sign a higher nonce), but the
+// answer can come without its reason, and the SDK then reports "still pending" for as long as it is asked. On 24–25
+// December a claim the faucet took during its signing holds stayed "queued" overnight while the faucet paid others; a
+// new nonce was paid in its first run. Half an hour and five such answers, with no "pending" or "paid" between them,
+// are far past a gateway's hiccup; the count is kept with the claim, so it carries from one run to the next.
+const DEAD_RECEIPT_MS = 30 * 60e3;
+const DEAD_RECEIPT_READS = 5;
 // The faucet out of funds (HTTP 503 low_balance, Retry-After 600): the same request goes again after its Retry-After,
 // up to this long. The IP's 3 grants a day (HTTP 429 ip_daily_budget): waited until the slot frees, or this long.
 const EMPTY_WAIT_SECONDS = 600;
@@ -1136,7 +1227,7 @@ async function refundFeeNow(api, address, action) {
 
 async function submitRecovery(client, channelId, action) {
   const cc = deps.sdk.computeChannel;
-  const chain = new cc.ComputeChannelChainClient(new cc.FlopChainSubmitter(client.api, client.signer, true));
+  const chain = new cc.ComputeChannelChainClient(new cc.FlopChainSubmitter(tippedApi(client.api, refundTip), client.signer, true));
   const id = hexToU8a(channelId);
   if (action === "timeout") return chain.timeout(id);
   if (action === "expireForceOpen") return chain.expireForceOpen(id);
@@ -1235,7 +1326,8 @@ export async function recoverOnce(client, journal, entry, send, t, outcomeWaitMs
     if (plan.action !== "finalize") {
       const fee = await refundFeeNow(client.api, client.signer?.address, plan.action);
       const amount = BigInt(entry.escrow ?? 0);
-      if (fee !== null && fee * REFUND_WORTH_PCT > amount * 100n) {
+      // The refund carries a tip too: what it costs is its fee and that.
+      if (fee !== null && (fee + refundTip()) * REFUND_WORTH_PCT > amount * 100n) {
         if (dear === null) log(t("refundUneconomic", { fee: formatFlop(fee, 4), amount: formatFlop(amount, 4) }));
         else dear.push({ fee, amount });
         return { plan: { action: "uneconomic" }, info };
@@ -1290,7 +1382,9 @@ async function returnedMeanwhile(client, journal, entries, t) {
         if (outcome.minerPaid) entry.minerPaid = String(outcome.minerPaid);
         noteCompute(entry, outcome.gn, t);
         journal.upsert(entry);
-      } else sum += BigInt(entry.escrow ?? 0);
+      } else if (outcome !== null || entry.seenOnChain === true) sum += BigInt(entry.escrow ?? 0);
+      // Else the chain never showed it: an open that did not get into a block. Nothing left the wallet, so nothing
+      // came back.
     } catch {
       break; // the chain does not answer now: a later run looks again
     }
@@ -1559,7 +1653,8 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
     get: (of) => (journal.data.faucet?.nonce === of ? journal.data.faucet.receipt : undefined),
     set: (of, receipt) => {
       if (journal.data.faucet?.nonce !== of) return;
-      journal.data.faucet = { ...journal.data.faucet, receipt };
+      const { unanswered: _old, ...kept } = journal.data.faucet; // a new receipt starts its own count
+      journal.data.faucet = { ...kept, receipt };
       journal.save();
       aboutReceipt = null;
       log(t("claimTaken"));
@@ -1567,6 +1662,18 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
     forget: (receipt) => {
       if (journal.data.faucet?.receipt !== receipt) return;
       delete journal.data.faucet.receipt;
+      journal.save();
+    },
+    heard: (status, body) => {
+      // An answer about the saved claim's receipt. A bare 502 is counted (DEAD_RECEIPT_MS). "Pending" and "paid" show that
+      // the faucet knows the claim, and a 502 with its reason or a 404 is an answer of its own: each ends the count. A
+      // busy, limited or blocked answer says nothing about the claim either way and leaves the count as it is.
+      const saved = journal.data.faucet;
+      if (typeof saved?.receipt !== "string") return;
+      const count = receiptAnswerCount(saved.unanswered, status, body, deps.now());
+      if (count === saved.unanswered) return;
+      if (count === undefined) delete saved.unanswered;
+      else saved.unanswered = count;
       journal.save();
     },
     told: (status, body) => {
@@ -1578,6 +1685,18 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
       aboutReceipt = [said.reason, said.error, `HTTP ${status}`].filter((x) => typeof x === "string").join(", ").slice(0, 200);
     },
   };
+  /** Minutes of bare 502s about this claim's receipt once that is past doubt (DEAD_RECEIPT_MS, DEAD_RECEIPT_READS), else null. */
+  const deadFor = () => (journal.data.faucet?.nonce === nonce
+    ? deadReceiptMinutes(journal.data.faucet.unanswered, deps.now(), { ms: DEAD_RECEIPT_MS, reads: DEAD_RECEIPT_READS }) : null);
+  /** Drops the claim the faucet dropped: says so, and the next request signs a higher nonce. */
+  const dropDead = (min) => {
+    log(t("claimDead", { min }));
+    nonce = nextClaimNonce(deps.now(), BigInt(nonce));
+    queued = false;
+    answered = null;
+    aboutReceipt = null;
+  };
+  let expectSaid = false; // what the tool will do about the 502s, said once
   const realFetch = globalThis.fetch;
   globalThis.fetch = claimFetch(realFetch, receipts, { ttlMs: CHAIN_CACHE_MS, now: deps.now });
   try {
@@ -1601,6 +1720,15 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
         }
       }
       if (kind === "failed") queued = false; // the queued claim's final answer: unpaid
+      // Checked right after an answer about the receipt, never on an earlier run's count alone: the look just taken
+      // is part of it, so a claim the faucet has answered properly since is not given up.
+      const dead = kind === "queued" ? deadFor() : null;
+      if (dead !== null) {
+        dropDead(dead);
+        await deps.sleep(IP_COOLDOWN_SECONDS * 1000);
+        attempt = patient ? attempt + 1 : 1; // a new claim: a plain run gives it its own tries
+        continue;
+      }
       if (isNonceReused(r) && (raised === false || queued)) {
         // The faucet wants a nonce above the address's previous one (DID Studio signs nanosecond nonces), or it dropped
         // a claim from its queue: a paid claim is answered with its transaction, a dropped one is used up and unpaid.
@@ -1665,6 +1793,10 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
             if (aboutReceipt !== null && aboutReceipt !== answered) {
               answered = aboutReceipt;
               log(t("claimLastAnswer", { detail: answered }));
+              if (expectSaid === false && journal.data.faucet?.unanswered !== undefined) {
+                expectSaid = true;
+                log(t("claimUnansweredPatient", { limit: Math.round(DEAD_RECEIPT_MS / 60e3) }));
+              }
             }
           }
           else if (deps.now() - noted >= 60e3) {
@@ -1708,6 +1840,9 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
     // The faucet holds the claim: the grant arrives when its turn comes, and the same request shows the result.
     log(t("claimQueued"));
     if (["blocked", "refused", "limited", "ipCap"].includes(kind) && answered === null) log(t("claimLastAnswer", { detail: faucetDetail(r) }));
+    // Bare 502s about the receipt, not yet past doubt: say what the tool will do, and how not to wait for it.
+    const u = journal.data.faucet?.unanswered;
+    if (u?.reads >= 2 && Number.isFinite(u.since)) log(t("claimUnanswered", { min: Math.max(1, Math.round((deps.now() - u.since) / 60e3)), limit: Math.round(DEAD_RECEIPT_MS / 60e3) }));
     return false;
   }
   const cap = capReason(r);
@@ -2008,6 +2143,15 @@ async function cmdClaim(opts, t) {
     const arrived = () => balanceReached(client.api, pair.address, before + parseFlop("0.5"));
     // A request saved by an earlier run may have been paid back then: the faucet then answers "accepted" again for the
     // old grant and nothing arrives. In that case a new request (new nonce) asks for the latest spending.
+    // --new: the saved request is given up (a claim the faucet neither pays nor ends); the next one signs a higher nonce.
+    if (opts.new === true && journal.data.faucet !== null && journal.data.faucet !== undefined) {
+      const old = String(journal.data.faucet.nonce ?? "");
+      const last = String(journal.data.lastClaimNonce ?? "");
+      if (/^\d+$/.test(old) && (/^\d+$/.test(last) === false || BigInt(old) > BigInt(last))) journal.data.lastClaimNonce = old;
+      journal.data.faucet = null;
+      journal.save();
+      log(t("claimNewForced"));
+    }
     const startedWithSaved = journal.data.faucet !== null && journal.data.faucet !== undefined;
     if (await claimGrant(pair, journal, t, retryMinutes, probe)) {
       if (await arrived() === false && startedWithSaved) {
@@ -2070,7 +2214,7 @@ async function runSession(client, journal, entry, chosen, prompt, maxTokens, t, 
   const stall = new Promise((_, reject) => { stalled = () => reject(Object.assign(new Error("session stalled past the refund point"), { stalled: true })); });
   const stopHeartbeat = startHeartbeat(client.api, entry, t, () => stalled());
   const run = deps.sdk.runDirectSession({
-    api: client.api, signer: client.signer, miner: chosen.address, model: chosen.model, prompt: promptFor(chosen.model, prompt),
+    api: tippedApi(client.api), signer: client.signer, miner: chosen.address, model: chosen.model, prompt: promptFor(chosen.model, prompt),
     maxFlop: chosen.escrow, maxTokens, maxDurationSeconds: SESSION_SECONDS, via: "force", endpoint: chosen.endpoint,
     ...(maxFeeMultiplierRaw === undefined ? {} : { maxFeeMultiplierRaw }),
     // The miner's capacity was read a minute or two ago; busy miners fill up in between, and a channel acknowledged
@@ -2372,10 +2516,135 @@ function refusedBeforeSending(error) {
   return null;
 }
 
+// A channel open can get into a block until its era ends: 64 blocks after the finalized block it was signed at (the
+// SDK's SPEND_ERA_PERIOD). The slack covers the moment between our look at that block and the SDK's signing.
+const OPEN_ERA_BLOCKS = 64n;
+const OPEN_ERA_SLACK = 16n;
+const OPEN_FATE_WAIT_MS = 5 * 60e3;
+
+/**
+ * What the SDK's journal concluded about a channel's open transaction: "failed" (it got into a block with an error, so
+ * its fee was paid), "dead" (it never got into a block before its era ended: nothing was paid), another status, or null
+ * when the journal does not say.
+ */
+async function openFate(spendJournal, channelId) {
+  if (spendJournal === null || !channelId) return null;
+  try {
+    await spendJournal.acquire();
+    try {
+      const same = (x) => String(x).toLowerCase() === String(channelId).toLowerCase();
+      return spendJournal.state().entries?.find((e) => e.kind === "open" && same(e.channel))?.status ?? null;
+    } finally {
+      await spendJournal.release();
+    }
+  } catch {
+    return null;
+  }
+}
+
+// A node that keeps only recent state (on 24 December the official one no longer had that of blocks an hour old) cannot
+// read an older block the way polkadot-js does: before it decodes a block it asks for the runtime version at its parent.
+const NO_OLD_STATE = /State already discarded/i;
+
+/** True when a chain read failed because the node no longer keeps that block's state (in the error or its causes). */
+function noOldState(error) {
+  for (let e = error, depth = 0; e !== undefined && e !== null && depth < 5; e = e.cause, depth++) {
+    for (const one of [e, ...(Array.isArray(e?.errors) ? e.errors : [])]) {
+      if (NO_OLD_STATE.test(String(one?.message ?? one))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * What happened to a journaled spend, from a node that no longer keeps the state of the blocks it could have been in:
+ * "dead", "succeeded", "unknown" (its era is still running), or null when this node cannot say. The SDK reads those
+ * blocks decoded, which needs their state. On 24 December, an hour after a channel open that never got into a block,
+ * the official node answered "State already discarded" and no channel could be opened any more: the SDK lets no new
+ * spend through while an earlier one is unresolved. What needs no old state:
+ * - the wallet's transaction counter at the finalized head still stands at the spend's own nonce after its era ended:
+ *   the transaction was never included, and no longer can be (a counter of 0 says less: an emptied account starts
+ *   over at 0, so there the blocks are searched);
+ * - its hash is in none of the blocks its era allowed. Block bodies are kept; they are compared undecoded, as the hash
+ *   of each transaction's bytes (the SDK's own scan, minus the decoding).
+ * A spend that is in a block needs that block's events to tell success from a failed call: only a channel the chain
+ * still shows proves an open. Anything else is left to a node that keeps history.
+ */
+export async function outcomeWithoutHistory(api, reader, entry) {
+  const birth = BigInt(entry.eraBirth);
+  const death = birth + BigInt(entry.eraPeriod);
+  const wanted = String(entry.txHash).toLowerCase();
+  if (/^0x[0-9a-f]{64}$/.test(wanted) === false) return null;
+  const head = await api.rpc.chain.getFinalizedHead();
+  const [at, header] = await Promise.all([api.at(head), api.rpc.chain.getHeader(head)]);
+  const block = BigInt(header.number.toString());
+  const nonce = BigInt((await at.query.system.account(entry.signer)).nonce.toString());
+  const own = BigInt(entry.accountNonce);
+  if (block >= death && nonce === own && own > 0n) return "dead";
+  const last = block < death ? block : death;
+  let found = false;
+  for (let start = birth + 1n; start <= last && found === false; start += 8n) {
+    const heights = [];
+    for (let height = start; height < start + 8n && height <= last; height++) heights.push(height);
+    const hits = await Promise.all(heights.map(async (height) => {
+      const hash = await api.rpc.chain.getBlockHash(height.toString());
+      const body = (await api.rpc.chain.getBlock.raw(hash))?.block;
+      if (!body || Array.isArray(body.extrinsics) === false || BigInt(body.header.number) !== height) throw new Error(`block ${height} could not be read`);
+      return body.extrinsics.some((bytes) => blake2AsHex(bytes) === wanted);
+    }));
+    found = hits.includes(true);
+  }
+  if (found === false) return block >= death || nonce > own ? "dead" : "unknown";
+  if (entry.kind === "open" && (await reader.channel(hexToU8a(entry.channel))).channel) return "succeeded";
+  return null;
+}
+
+/**
+ * The runtime's txOutcome with that second way: asked when the SDK's own look fails, whatever the reason. A proof stands
+ * on its own; without one the SDK's error is passed on. `settled(outcome)` hears of a record closed this way.
+ */
+function withoutHistory(rt, api, settled = () => {}) {
+  const ask = rt.txOutcome;
+  if (typeof ask !== "function") return rt;
+  rt.txOutcome = async (entry) => {
+    try {
+      return await ask.call(rt, entry);
+    } catch (error) {
+      const outcome = await steadily(() => outcomeWithoutHistory(api, rt, entry)).catch(() => null);
+      if (outcome === null) throw error;
+      if (outcome !== "unknown") settled(outcome);
+      return outcome;
+    }
+  };
+  return rt;
+}
+
+/**
+ * Has the SDK's journal settle the spends it still calls unresolved, by its own reconcile (what a session does when it
+ * opens and when it closes). Asked after an open that was sent and not confirmed, once the chain can say how it ended:
+ * the journal lets no new spend through before that, and a later run would have to read those blocks from a node that
+ * may no longer keep them. Best effort: true when it ran.
+ */
+async function settleSpends(spendJournal, reader) {
+  const reconcile = deps.sdk.computeChannel.reconcileSpendJournal;
+  if (spendJournal === null || typeof reconcile !== "function") return false;
+  try {
+    await spendJournal.acquire();
+    try {
+      await reconcile(spendJournal, reader);
+    } finally {
+      await spendJournal.release();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The SDK's own journal of multi-turn sessions (under KFA_HOME), and the submitter whose spends it records. */
 function sessionJournal(client) {
   const cc = deps.sdk.computeChannel;
-  const submitter = new cc.FlopChainSubmitter(client.api, client.signer, true);
+  const submitter = new cc.FlopChainSubmitter(tippedApi(client.api), client.signer, true);
   const spendJournal = new cc.FileSpendJournal(join(stateDir(), "sessions"), TESTNET_GENESIS, submitter.payer, { payersRoot: join(stateDir(), "payers") });
   return { submitter, spendJournal };
 }
@@ -2529,6 +2798,8 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
   const result = { status: "open", turns: 0, gn: 0n, end: null };
   const consts = chainConstants(client.api);
   let opens = 0; // channel opens the SDK was let through to sign
+  let signedAt = null; // the finalized block right before the SDK signed the open: its era cannot be born earlier
+  let spendView = null; // the SDK's journal as this session sees it
   let session;
   try {
     // Our journal learns the channel the moment the SDK journals it, before the open is broadcast.
@@ -2549,6 +2820,7 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
     };
     const shared = ctx.sdkJournal();
     const { journal: spendJournal, leave } = shared.forSession(mirror);
+    spendView = spendJournal;
     ctx.leaveJournal = leave;
     // The SDK's lifetime budget is kept per session: what its journal already debited, plus this session's cap.
     await spendJournal.acquire();
@@ -2563,9 +2835,9 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
     const auth = { key: null, channelId: null, challenge: null };
     const fetchImpl = minerFetch(auth);
     ctx.minerAnswers = () => fetchImpl.answers(chosen.endpoint, chosen.proof.enclaveKey);
-    const rt = steadyRuntime(await cc.createLongSessionRuntime({
+    const rt = withoutHistory(steadyRuntime(await cc.createLongSessionRuntime({
       api: client.api, endpoint: chosen.endpoint, miner: chosen.address, turnTimeoutSeconds: LONG_TURN_TIMEOUT_SECONDS, fetchImpl,
-    }));
+    })), client.api, (outcome) => { if (outcome === "dead") log(t("oldRecordSettled")); });
     const connect = rt.connect;
     rt.connect = (channelId, key, ...rest) => {
       Object.assign(auth, { channelId, key });
@@ -2587,6 +2859,7 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
         if (await minerIsFull(client.api, chosen.address)) throw capacityGone();
         if (stop.requested) throw Object.assign(new Error("stopped before the open"), { stoppedEarly: true });
         opens++;
+        signedAt = await rt.finalizedBlock().then((block) => (typeof block === "bigint" ? block : null), () => null);
       },
       worstCaseTurnGn: (envelope) => ctx.worst(envelope), enclaveKey: hexToU8a(chosen.proof.enclaveKey), runtime: rt,
       ...(ctx.sdkCeiling === undefined ? {} : { maxFeeMultiplierRaw: ctx.sdkCeiling }),
@@ -2896,10 +3169,17 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
     const onChain = await rt.channel(hexToU8a(entry.channelId)).then((v) => v.channel).catch(() => undefined);
     if (onChain === null) {
       const unsigned = refusedBeforeSending(failure) !== null;
+      // Was the open's fee paid? The SDK's journal says "failed" for an open that got into a block with an error (fee
+      // paid) and "dead" for one that never got into a block before its era ended (nothing paid). When it does not
+      // say, a send whose outcome was never confirmed counts as never included. On 24 December, with full blocks, five
+      // of seven opens ended that way and the tool said their fee had been paid.
+      const fate = unsigned ? null : await openFate(spendView, entry.channelId);
+      const unpaid = unsigned === false && (fate === "dead" || (fate !== "failed" && unconfirmedSend(failure)));
       entry.status = "closed";
       if (unsigned) entry.note = "not sent: the SDK refused to sign";
+      else if (unpaid) entry.note = "the open never got into a block: nothing was paid";
       journal.upsert(entry);
-      return { ...result, status: "noSpend", submitted: unsigned === false, unsigned, error: failure };
+      return { ...result, status: "noSpend", submitted: unsigned === false, unsigned, unpaid, error: failure };
     }
   }
   if (record?.state === "closed" && result.turns > 0) {
@@ -2914,22 +3194,50 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
   // The open was sent but its outcome was not confirmed in time (finality lagged): the miner was asked nothing, so it is
   // not at fault, and the channel may well be open.
   const unconfirmed = result.turns === 0 && unconfirmedSend(failure);
-  if (result.end === null) {
-    // The window, when the chain already shows the channel: what the refund waits for.
-    const opened = await rt.channel(hexToU8a(entry.channelId)).then((v) => v.channel).catch(() => null);
-    if (opened && typeof opened.openedAt === "bigint" && typeof opened.maxDuration === "bigint") {
-      result.end = opened.openedAt + opened.maxDuration;
-      entry.endBlock = result.end.toString();
-    }
-  }
   if (failure) {
     entry.error = String(failure?.message ?? failure).slice(0, 400);
     // The warm-up is turn 0: with no verified turn the miner never served the channel.
     const detail = entry.error.replace(/\s+/g, " ").trim().slice(0, 300) || "-";
     log(unconfirmed ? t("longOpenUnconfirmed", { error: detail }) : result.turns === 0 ? t("longOpenFail", { error: detail }) : t("longTurnFail", { k: result.turns, error: detail }));
   }
+  let onChain = null; // whether the chain shows the channel: true, false, or null when it could not be read
+  let lost = false; // an unconfirmed open that never got into a block before its era ended: nothing was paid
+  if (result.end === null) {
+    const look = () => rt.channel(hexToU8a(entry.channelId)).catch(() => null);
+    let view = await look();
+    // An unconfirmed open the chain does not show may still be on its way: it can get into a block until its era ends,
+    // and that block then has to be finalized. So the channel is looked for once more when the finalized head has
+    // passed the era's end; only then "not there" means it never opened and nothing was paid.
+    if (unconfirmed && view !== null && view.channel === null && signedAt !== null && typeof view.block === "bigint") {
+      const deadAt = signedAt + OPEN_ERA_BLOCKS + OPEN_ERA_SLACK;
+      if (view.block < deadAt) {
+        log(t("longOpenSettling", { sec: Math.max(5, Math.ceil(Number(deadAt - view.block) * spb)) }));
+        const giveUpAt = deps.now() + OPEN_FATE_WAIT_MS;
+        await waitForBlock(rt, deadAt, () => {}, stop, async () => (deps.now() >= giveUpAt ? null : rt.finalizedBlock().catch(() => 0n)));
+        view = await look();
+      }
+      lost = view !== null && view.channel === null && typeof view.block === "bigint" && view.block >= deadAt;
+    }
+    // The SDK's journal still calls that open unresolved (its close looked before the chain could say). Settled now,
+    // while the node still keeps those blocks: left open, it stops every later open, in this run and the next.
+    if (unconfirmed) await settleSpends(spendView, rt);
+    const opened = view?.channel ?? null;
+    if (view !== null) onChain = opened !== null;
+    // The window, when the chain already shows the channel: what the refund waits for.
+    if (opened && typeof opened.openedAt === "bigint" && typeof opened.maxDuration === "bigint") {
+      result.end = opened.openedAt + opened.maxDuration;
+      entry.endBlock = result.end.toString();
+    }
+  } else onChain = true;
+  if (onChain === true) entry.seenOnChain = true;
+  if (lost) {
+    // Left "failed" in our journal, not closed: a later run looks at the chain again before it forgets the channel.
+    entry.note = "the open never got into a block by the end of its era: nothing was paid";
+    journal.upsert(entry);
+    return { ...result, status: "noSpend", submitted: true, unsigned: false, unpaid: true, lost: true, error: failure };
+  }
   journal.upsert(entry);
-  return { ...result, status: "open", unconfirmed, error: failure, note: record?.note ?? null };
+  return { ...result, status: "open", unconfirmed, onChain, error: failure, note: record?.note ?? null };
 }
 
 async function cmdSpend(opts, t, lang) {
@@ -2975,7 +3283,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     const feesNow = async () => {
       const fees = await channelFeesNow(client.api, pair.address, long);
       if (fees === null) return null;
-      reserve = maxBig(FEE_RESERVE, fees.open + fees.refund); // this session's open, and its refund if it fails
+      reserve = maxBig(FEE_RESERVE, fees.open + fees.refund + txTipRaw + refundTip()); // this session's open, and its refund if it fails (each with its tip)
       lastFees = { ...fees, session: fees.open, high: fees.open * 4n > s.perSession };
       return lastFees;
     };
@@ -2989,6 +3297,8 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     if (s.maxTokens > LONG_REPLY_TOKENS) log(t("longReply", { n: s.maxTokens }));
     const fees = await feesNow();
     if (fees !== null) log(t("feeNow", { open: formatFlop(fees.open, 4), refund: formatFlop(fees.refund, 4) }));
+    if (txTipRaw <= 0n) log(t("tipOff"));
+    else log(t("tipNote", { tip: formatFlop(txTipRaw, 4), enough: ENOUGH_TIP }));
     // Above the fee ceiling (50x unless --max-fee-multiplier says otherwise) the SDK opens no session. We do not
     // recommend spending there: an attended run says so with the fee and asks; a "yes" lifts the ceiling to the
     // runtime's 100x cap for this run. An unattended run (--yes) does not go on unless the user set the ceiling.
@@ -3059,12 +3369,20 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     let spent = 0n;
     let granted = 0n; // faucet grants that arrived during the run (--claim)
     let openFees = 0n; // what this run's channel opens cost by themselves, at the fee shown before each
-    const openSent = (fee = lastFees?.open ?? 0n) => { openFees += fee; };
+    const openCost = () => (lastFees?.open ?? 0n) + txTipRaw; // an open's network fee and its tip
+    const openSent = (fee = openCost()) => { openFees += fee; };
+    // Opens whose channel the chain had not shown when they were given up: their fee counts once the chain shows it.
+    const openFeeOf = new Map();
+    const givenUp = new Set(); // of those, the ones whose era was waited out: the chain was asked and had no channel
     const runEntries = []; // this run's channels, to tell network fees from escrow still locked
     let settled = 0;
     let failed = 0;
     let failStreak = 0;
     let costlyStreak = 0; // failures in a row that sent a channel open, so paid network fees
+    let sentStreak = 0; // failures in a row whose channel open was sent at all (paid or not)
+    // Opens that cost nothing: a higher tip helps only while the run's is under what it takes.
+    const freeWord = () => (moreTip() !== null ? "tooManyFree" : "tooManyFreeTipped");
+    const otherRpc = () => [...RPC_BACKUPS, RPC_DEFAULT].find((url) => url !== opts.rpc);
     let unsignedStreak = 0; // opens in a row the SDK refused to sign: nothing paid, but the RPC node is unusable
     // The SDK refused to sign the open because the RPC node's view of the chain was unusable: nothing was sent or paid
     // and the miner is not at fault, so the same session is tried again (same miner, if it still ranks first) after a
@@ -3072,7 +3390,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     const unsignedPause = async (reason, say = log) => {
       unsignedStreak++;
       if (unsignedStreak >= UNSIGNED_LIMIT) {
-        log(t("unsignedStop", { n: unsignedStreak, rpc: [...RPC_BACKUPS, RPC_DEFAULT].find((url) => url !== opts.rpc) }));
+        log(t("unsignedStop", { n: unsignedStreak, rpc: otherRpc() }));
         return false;
       }
       say(t("unsignedSpend", { error: String(reason).replace(/\s+/g, " ").trim().slice(0, 300) || "-", sec: UNSIGNED_RETRY_SECONDS }));
@@ -3099,7 +3417,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     const startLong = (n, chosen, entry) => {
       // Side by side, the session's number takes the place of its lines' indent.
       const say = s.parallel === 1 ? log : (line) => log(String(line).replace(/^ {5}/gm, `[${n}]`.padEnd(5)));
-      const job = { n, chosen, entry, say, openFee: lastFees?.open ?? 0n };
+      const job = { n, chosen, entry, say, openFee: openCost() };
       const ctx = { t, lang, s, stop, sdkCeiling, say, tasks, held: null, sdkJournal: () => (sdkJournal ??= sharedJournal(client)) };
       job.opened = new Promise((resolve) => { ctx.opened = () => resolve(null); });
       stop.running++;
@@ -3117,7 +3435,9 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
       const detail = String(r.error?.message ?? r.error ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
       const gaveUp = () => {
         if (costlyStreak < 2 && failStreak < 4) return false;
-        if (noMore === false) log(t("tooManyFails", { n: failStreak }));
+        // Four in a row that cost nothing: said as such, not as wasted fees. Opens that were sent and never got into a
+        // block point at full blocks (a higher tip helps); when none was even sent, the node or the miners are it.
+        if (noMore === false) log(t(costlyStreak > 0 ? "tooManyFails" : sentStreak > 0 ? freeWord() : "tooManyUnsent", { n: failStreak, more: moreTip(), rpc: otherRpc() }));
         return true;
       };
       if (r.status === "fee") {
@@ -3135,7 +3455,8 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
         return "stop";
       }
       if (r.status === "noSpend") {
-        runEntries.splice(runEntries.indexOf(entry), 1);
+        // An open that was given up as never included stays in the list: the summary looks at the chain once more.
+        if (r.lost !== true) runEntries.splice(runEntries.indexOf(entry), 1);
         if (r.stopped) {
           say(t("longEndStop"));
           return "stop";
@@ -3148,16 +3469,32 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
         }
         if (r.unsigned) return (await unsignedPause(refusedBeforeSending(r.error) ?? detail, say)) ? "again" : "stop";
         unsignedStreak = 0;
-        // Nothing was escrowed: the same session number goes to the next miner.
-        if (r.submitted) openSent(job.openFee);
-        say(t(r.submitted ? "longOpenFailedTx" : "longNoOpen", { error: detail || "-" }));
+        if (r.submitted !== true && noOldState(r.error)) {
+          // An earlier spend's record could not be settled on this node, and the SDK opens nothing before it is: every
+          // miner would stop at the same place. Nothing was sent or paid.
+          say(t("longOldRecord", { rpc: RPC_BACKUPS[0] }));
+          return "stop";
+        }
+        // Nothing was escrowed: the same session number goes to the next miner. An open that got into a block with an
+        // error paid its fee; one that never got into a block (full blocks, its two minutes ran out) paid nothing.
+        const feePaid = r.submitted === true && r.unpaid !== true;
+        if (feePaid) openSent(job.openFee);
+        else if (r.lost === true) {
+          openFeeOf.set(entry, job.openFee); // counted only if the chain shows the channel after all
+          givenUp.add(entry);
+        }
+        say(r.lost === true ? t("longOpenLost") : t(r.submitted !== true ? "longNoOpen" : feePaid ? "longOpenFailedTx" : "longOpenDead", { error: detail || "-" }));
         cooldown.add(chosen.address);
         failStreak++;
-        if (r.submitted) costlyStreak++; // its fee was paid, like a session that failed after its open
+        if (r.submitted === true) sentStreak++;
+        if (feePaid) costlyStreak++; // its fee was paid, like a session that failed after its open
         return gaveUp() ? "stop" : "again";
       }
       unsignedStreak = 0;
-      openSent(job.openFee);
+      // The open's fee: paid when the channel is on chain. An unconfirmed open the chain could not be asked about is
+      // settled by the summary, which looks again.
+      if (r.unconfirmed === true && r.onChain !== true) openFeeOf.set(entry, job.openFee);
+      else openSent(job.openFee);
       const escrow = BigInt(entry.escrow);
       if (r.status === "settled") {
         spent += escrow;
@@ -3193,7 +3530,8 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
       const named = parseMinimumEscrow(detail);
       const belowMinimum = named !== null && named > escrow;
       if (r.unconfirmed) {
-        say(t("longUnconfirmed", { n, min }));
+        // The chain shows the channel: it opened, only too late for the session. Else nobody could tell yet.
+        say(t(r.onChain === true ? "longOpenedLate" : "longUnconfirmed", { n, min }));
       } else if (r.turns === 0) {
         say(belowMinimum ? t("longBelowMinimum", { n, min: formatFlop(named, 4), paid: formatFlop(escrow, 4), left: min }) : t("longUnserved", { n, min }));
       } else if (r.dropped) {
@@ -3503,7 +3841,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
           cooldown.add(chosen.address);
           if (error?.channelId instanceof Uint8Array || entry.channelId) {
             costlyStreak++;
-            openSent();
+            openFeeOf.set(entry, openCost()); // counted by the summary once the chain has shown the channel
           }
           const message = String(error?.message ?? error);
           log(t("sessionFail", { n, error: message.slice(0, 300) }));
@@ -3577,7 +3915,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
           }
           // Two failures in a row that each paid a channel open stop the run (four, when nothing was submitted).
           if (costlyStreak >= 2 || failStreak >= 4) {
-            log(t("tooManyFails", { n: failStreak }));
+            log(t(costlyStreak === 0 ? freeWord() : "tooManyFails", { n: failStreak, more: moreTip(), rpc: otherRpc() }));
             break;
           }
         }
@@ -3596,18 +3934,65 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     }
     if (broken !== null) throw broken;
     const endBalance = await rpcRetry(() => freeBalance(client.api, pair.address), t);
+    // This run's unfinished channels as the chain shows them now. One whose open never got into a block holds nothing
+    // and cost nothing: summed as locked escrow and as paid fees, such opens made a run that paid nothing say "~1.89
+    // FLOP of fees" and "~4.11 FLOP arrived" (24 December, with full blocks).
+    let locked = 0n;
+    let lockedCount = 0;
+    let unclear = 0n; // escrow of a channel that is gone from the chain and whose end the explorer does not show yet
+    for (const e of runEntries) {
+      if (!e.channelId) continue;
+      if (["prepared", "failed"].includes(e.status)) {
+        const state = await rpcRetry(() => inspectChannel(client.api, e.channelId, { deadlines: false }), t).then((info) => info.state, () => undefined);
+        if (state === undefined) {
+          // The chain does not answer: counted as before, as a channel that may be open, unless it was asked when
+          // the open's era had ended and showed none.
+          if (givenUp.has(e) === false) {
+            locked += BigInt(e.escrow);
+            lockedCount++;
+          }
+        } else if (state !== null) {
+          if (e.seenOnChain !== true) {
+            e.seenOnChain = true;
+            journal.upsert(e);
+          }
+          if (state !== "Closed") {
+            locked += BigInt(e.escrow);
+            lockedCount++;
+          }
+        } else if (e.seenOnChain === true) {
+          // It was open and is gone: its miner settled it after all, or someone sent its refund.
+          const outcome = await channelOutcome(e).catch(() => null);
+          if (outcome?.paid) {
+            e.status = "settled";
+            if (outcome.minerPaid) e.minerPaid = String(outcome.minerPaid);
+            log(t("paymentLandedLater", { channel: `${e.channelId.slice(0, 10)}…`, paid: outcome.minerPaid ? formatFlop(outcome.minerPaid, 4) : "?" }));
+            noteCompute(e, outcome.gn, t);
+            journal.upsert(e);
+            spent += BigInt(e.escrow);
+            settled++;
+            failed = Math.max(0, failed - 1);
+            if (outcome.gn !== null && outcome.gn !== undefined) {
+              computeGn += outcome.gn;
+              computeVouchers += minBig(outcome.gn * VOUCHER_PRICE_PER_GN, BigInt(e.escrow));
+            }
+          } else if (outcome === null) unclear += BigInt(e.escrow);
+        }
+      }
+      if (e.seenOnChain === true && openFeeOf.has(e)) openFees += openFeeOf.get(e);
+    }
     // Network fees this run paid: what left the wallet, less the payments to miners and any escrow still locked, plus
     // what came in: grants, and the money of earlier channels (anyone may send an expired channel's refund).
-    const locked = runEntries.filter((e) => e.channelId && ["prepared", "failed"].includes(e.status)).reduce((sum, e) => sum + BigInt(e.escrow), 0n);
     const returned = await returnedMeanwhile(client, journal, waiting, t);
-    let feesPaid = maxBig(0n, startBalance + granted + returned - endBalance - spent - locked);
+    let feesPaid = maxBig(0n, startBalance + granted + returned - endBalance - spent - locked - unclear);
     // Far less than the opens alone cost: money came in that this run did not ask for, usually the grant of an earlier
     // claim that was still in the faucet's queue. The fees are then the opens'.
-    const unasked = openFees + spent + locked + endBalance - startBalance - granted - returned;
+    const unasked = openFees + spent + locked + unclear + endBalance - startBalance - granted - returned;
     if (openFees > 0n && unasked >= GRANT_SEEN_RAW) feesPaid = openFees;
     log(t("summary", {
       ok: settled, fail: failed, spent: formatFlop(spent, 4), fees: formatFlop(feesPaid, 4), before: formatFlop(startBalance, 4), after: formatFlop(endBalance, 4),
     }));
+    if (locked > 0n) log(t("summaryLocked", { n: lockedCount, amount: formatFlop(locked, 4) }));
     if (returned > 0n) log(t("summaryReturned", { amount: formatFlop(returned, 4) }));
     if (openFees > 0n && unasked >= GRANT_SEEN_RAW) log(t("summaryUnasked", { amount: formatFlop(unasked, 4) }));
     if (computeGn > 0n) log(t("summaryCompute", { gn: computeGn.toString(), voucher: formatFlop(computeVouchers, 6) }));
@@ -3705,6 +4090,7 @@ async function mainWith(command, opts, rest, t, lang) {
 async function runCommand(command, opts, t, lang) {
   try {
     await cryptoWaitReady();
+    txTipRaw = tipOption(opts, t);
     if (opts.version === true || command === "version") log(VERSION);
     else if (command === undefined || opts.help === true || command === "help") log(t("usage", { version: VERSION }));
     else if (["status", "claim", "spend", "recover"].includes(command) && typeof opts.keystore !== "string") {

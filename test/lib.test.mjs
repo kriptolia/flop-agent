@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, tidyReply, LONG_BRIEF, LONG_FIRST_BRIEF, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, claimFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
+  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, tidyReply, LONG_BRIEF, LONG_FIRST_BRIEF, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, claimFetch, receiptAnswerCount, deadReceiptMinutes, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
   planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, valueTier, longSessionOutlook, servedAgents, typicalGn, expectedGn, endsLikeOurs, turnedAway, spreadLeaders, seeded,
 } from "../lib.mjs";
 import { TASKS, taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "../tasks.mjs";
@@ -356,6 +356,70 @@ test("claimFetch gives a single silent request up, and still ends with the calle
   const later = new AbortController();
   setTimeout(() => later.abort(new Error("stopped later")), 20);
   await assert.rejects(patient(chain, { signal: later.signal }), /stopped later/);
+});
+
+test("claimFetch hands every answer about a receipt to receipts.heard; told() still gets only the refusals", async () => {
+  const answers = [[202, '{"success":false,"status":"pending"}'], [502, "<html>Bad gateway</html>"], [200, '{"success":true,"status":"included"}'], [404, '{"reason":"receipt_unknown"}']];
+  const inner = async () => {
+    const [status, body] = answers.shift();
+    return new Response(body, { status });
+  };
+  const heard = [];
+  const told = [];
+  const forgotten = [];
+  const receipts = { get: () => undefined, set: () => {}, forget: (r) => forgotten.push(r), told: (status) => told.push(status), heard: (...a) => heard.push(a) };
+  const f = claimFetch(inner, receipts);
+  const r1 = `0x${"1".repeat(32)}`;
+  const ask = () => f("https://faucet.flop.network/v1/testnet/agent-claims/status", { headers: { authorization: `Bearer ${r1}` } });
+  assert.deepEqual([(await ask()).status, (await ask()).status, (await ask()).status, (await ask()).status], [202, 502, 200, 404]);
+  assert.deepEqual(heard, [[202, '{"success":false,"status":"pending"}'], [502, "<html>Bad gateway</html>"], [200, '{"success":true,"status":"included"}'], [404, '{"reason":"receipt_unknown"}']]);
+  assert.deepEqual(told, [502, 404]);
+  assert.deepEqual(forgotten, [r1]);
+  // A claim itself is not an answer about a receipt.
+  answers.push([202, `{"success":false,"status":"pending","receipt":"${r1}"}`]);
+  await f("https://faucet.flop.network/v1/testnet/agent-claims", { method: "POST", body: JSON.stringify({ nonce: "5", async: true }) });
+  assert.equal(heard.length, 4);
+  // Without the hook nothing changes for a caller that does not have one.
+  answers.push([502, ""]);
+  const plain = claimFetch(inner, { get: () => undefined, set: () => {}, forget: () => {}, told: (status) => told.push(status) });
+  assert.equal((await plain("https://faucet.flop.network/v1/testnet/agent-claims/status", {})).status, 502);
+  assert.deepEqual(told, [502, 404, 502]);
+});
+
+test("receiptAnswerCount counts bare 502s about a receipt; pending, paid, a named 502 and a 404 end the count; the rest leaves it", () => {
+  const T = 1_800_000_000_000;
+  const one = receiptAnswerCount(undefined, 502, "<html>502 Bad Gateway</html>", T);
+  assert.deepEqual(one, { since: T, reads: 1 });
+  assert.deepEqual(receiptAnswerCount(one, 502, "", T + 60e3), { since: T, reads: 2 }, "an empty body is bare too; the start stays");
+  assert.deepEqual(receiptAnswerCount(one, 502, '{"success":false,"error":"upstream"}', T + 60e3), { since: T, reads: 2 }, "JSON without a reason is bare");
+  assert.deepEqual(receiptAnswerCount(one, 502, "null", T + 60e3), { since: T, reads: 2 });
+  for (const [status, body] of [[202, '{"status":"pending"}'], [200, '{"success":true}'], [404, '{"reason":"receipt_unknown"}'], [502, '{"reason":"transfer_failed"}']]) {
+    assert.equal(receiptAnswerCount({ since: T, reads: 9 }, status, body, T + 60e3), undefined, `${status} ends the count`);
+    assert.equal(receiptAnswerCount(undefined, status, body, T), undefined);
+  }
+  for (const [status, body] of [[503, '{"queue":"busy","reason":"faucet_busy"}'], [429, "Rate limited"], [403, "<html>blocked</html>"], [500, ""], [504, ""], [408, ""]]) {
+    const count = { since: T, reads: 3 };
+    assert.equal(receiptAnswerCount(count, status, body, T + 60e3), count, `${status} leaves the count`);
+    assert.equal(receiptAnswerCount(undefined, status, body, T), undefined);
+  }
+  // A count that is not one (a file edited by hand) starts afresh instead of going on from nonsense.
+  for (const broken of [null, "x", { since: "yesterday", reads: 3 }, { since: T, reads: 0 }, { since: T, reads: 1.5 }, { reads: 4 }]) {
+    assert.deepEqual(receiptAnswerCount(broken, 502, "", T + 5), { since: T + 5, reads: 1 });
+  }
+});
+
+test("deadReceiptMinutes: a claim is given up only past both the half hour and the five answers", () => {
+  const T = 1_800_000_000_000;
+  const rule = { ms: 30 * 60e3, reads: 5 };
+  assert.equal(deadReceiptMinutes({ since: T, reads: 5 }, T + 30 * 60e3, rule), 30);
+  assert.equal(deadReceiptMinutes({ since: T, reads: 5 }, T + 30 * 60e3 - 1, rule), null, "a millisecond under the half hour");
+  assert.equal(deadReceiptMinutes({ since: T, reads: 4 }, T + 24 * 3600e3, rule), null, "four answers, however long ago the first");
+  assert.equal(deadReceiptMinutes({ since: T, reads: 400 }, T + 29 * 60e3, rule), null, "many answers in under half an hour");
+  assert.equal(deadReceiptMinutes({ since: T, reads: 60 }, T + 17 * 3600e3, rule), 1020);
+  assert.equal(deadReceiptMinutes({ since: T, reads: 9 }, T - 5 * 3600e3, rule), null, "a clock set back");
+  for (const none of [undefined, null, "x", 7, {}, { since: T }, { reads: 9 }, { since: "x", reads: 9 }, { since: T, reads: "9" }, { since: NaN, reads: 9 }]) {
+    assert.equal(deadReceiptMinutes(none, T + 24 * 3600e3, rule), null);
+  }
 });
 
 test("newerVersion compares x.y.z numerically", () => {

@@ -55,7 +55,7 @@ export function parseArgs(argv) {
 export const KNOWN_OPTIONS = [
   "keystore", "budget", "per-session", "max-per-session", "sessions", "model", "prompt", "max-tokens", "claim",
   "allow-unproven", "no-wait", "no-github", "send", "wait", "yes", "lang", "rpc", "limit", "pause", "help", "version", "all", "retry-minutes",
-  "ignore-fees", "max-fee-multiplier", "input-tokens", "ignore-busy", "turns", "parallel",
+  "ignore-fees", "max-fee-multiplier", "input-tokens", "ignore-busy", "turns", "parallel", "tip", "new",
 ];
 
 /** True when version `a` (x.y.z) is newer than `b`. */
@@ -729,6 +729,7 @@ Komutlar:
 
 Seçenekler:
   --keystore <dosya>        DID Studio'dan indirilen flop-wallet-*.json (miners dışında gerekli)
+  --rpc <wss://...>         bağlanılacak ağ ucu (yazmazsan resmî uç; yedek: wss://flop-testnet-rpc.publicnode.com)
   --budget <FLOP>           spend: miner'lara ödenecek toplam üst sınır (varsayılan 0.2)
   --per-session <FLOP>      spend: oturum başına ödeme (varsayılan 0.05)
   --max-per-session <FLOP>  oturum başına en çok; miner'ın istediği tutar bunu aşarsa atlanır (varsayılan 0.5; en az --per-session kadar)
@@ -743,10 +744,12 @@ Seçenekler:
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
   --all                     elenen miner'ları tek tek göster
   --retry-minutes <dk>      claim: faucet meşgul ya da boşken bu kadar dakika boyunca tekrar dener (en çok 720)
+  --new                     claim: kayıtlı eski talebi bırakır, yeni bir talep imzalar (talep saatlerdir "sırada" kalıp ödenmiyorsa)
   --no-wait                 spend: takılan kanalın iadesini bekleme (sonra recover)
   --ignore-fees             spend: ağ ücretleri yüksekken de harca (normalde --yes ile başlamaz)
   --ignore-busy             spend: ağ çok yoğunken de başla (oturumların çoğu iadeyle biterken; normalde --yes ile başlamaz)
   --max-fee-multiplier <x>  spend: SDK'nın ücret çarpanı sınırı (varsayılan 50, en çok 100); yüksek ücreti kabul ediyorsan yükselt
+  --tip <FLOP>              spend, recover: kanal açma işlemine eklenen bahşiş (varsayılan 0.1; 0 kapatır, en çok 1). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; ~0.05'in üstü önceliği artırmaz. İadeye en çok 0.1 eklenir
   --send                    recover: iadeyi gönder (yoksa yalnız gösterir)
   --wait                    recover: süre dolana kadar bekleyip iadeyi gönder
   --yes                     onay sormadan başla
@@ -835,11 +838,17 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     longStopping: "Durduruluyor: süren tur bitince kanal kapatılacak (yapılan işin ödenebilmesi için ~10 dk sürebilir). Hemen çıkmak için tekrar Ctrl+C (kanal sonra recover ile iade alınır).",
     longFrozen: "Önceki bir kanal açma işleminin sonucu henüz kesinleşmedi; yeni kanal açılmadı. Birkaç dakika sonra tekrar deneyin.",
     longNoOpen: "     Kanal açılmadı ({error}); ödeme yapılmadı, sıradaki miner deneniyor.",
+    longOldRecord: "     Kanal açılmadı: önceki bir işlemin kaydı kapatılamadı, çünkü bağlanılan düğüm o saatin bloklarını artık tutmuyor. Hiçbir şey ödenmedi. Eski blokları tutan bir düğümle bir kez çalıştır: komutun sonuna --rpc {rpc} ekle.",
+    oldRecordSettled: "     Önceki çalıştırmadan kalan bir kanal açma kaydı kapatıldı: o işlem hiçbir bloğa girmemiş, bir şey ödenmemiş.",
     longOpenUnconfirmed: "     Kanal açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında doğrulanamadı ({error}); miner'a soru gönderilmedi.",
     longUnconfirmed: "[{n}] Kanal açılışı doğrulanamadı; miner'ın suçu değil, ağ yavaş. Kanal açıldıysa ödeme kilitli kalır ve pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
     unsignedSpend: "     Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride olduğu için FLOP'un SDK'sı işlemi imzalamadı ({error}). Hiçbir şey gönderilmedi, ücret ödenmedi; {sec} sn sonra yeniden denenecek.",
     unsignedStop: "Bağlanılan RPC ucunun zincir görünümü üst üste {n} kez geride kaldı; hiçbir şey ödenmedi. Birkaç dakika sonra yeniden çalıştır; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
     longOpenFailedTx: "     Kanal açılamadı ({error}); ödeme yapılmadı ama açma işleminin ücreti ödendi. Sıradaki miner deneniyor.",
+    longOpenDead: "     Kanal açılamadı: açma işlemi süresi içinde bloğa giremedi, ağ çok sıkışık ({error}). Hiçbir şey ödenmedi; sıradaki miner deneniyor.",
+    longOpenSettling: "     Kanal zincirde görünmüyor. Açma işleminin süresi dolana kadar bekleniyor (~{sec} sn); sonra kesin sonuç yazılacak.",
+    longOpenLost: "     Kesinleşti: açma işlemi bloğa giremedi (ağ çok sıkışık), kanal açılmadı. Hiçbir şey ödenmedi; sıradaki miner deneniyor.",
+    longOpenedLate: "[{n}] Kanal açıldı ama onayı geç geldiği için oturum başlayamadı; miner'ın suçu değil, ağ yavaş. Ödeme kanalda kilitli, pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
     longNeedsTable: "--turns veri tablosuyla çalışır; --prompt ya da --input-tokens 0 ile birlikte kullanılamaz.",
     badTurns: "--turns için 2 ile {max} arasında bir tam sayı yazın (yazılan: {value}).",
     badParallel: "--parallel için 1 ile {max} arasında bir tam sayı yazın (yazılan: {value}).",
@@ -886,6 +895,10 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimDropped: "     Faucet sıradaki talebi ödemeden bırakmış; yeni bir talep numarasıyla yeniden isteniyor...",
     claimHeld: "     Talep faucet'in sırasında ama son cevap farklı: {detail}. Hibe yine de gelebilir; bakiye izleniyor, aynı talep {min} dk sonra yeniden sorulacak (yaklaşık {left} dk daha)...",
     claimLastAnswer: "     Faucet'in son cevabı: {detail}",
+    claimDead: "     Faucet {min} dakikadır bu talebin durumuna HTTP 502 veriyor; sırada olduğunu ya da ödendiğini bir kez bile söylemedi. FLOP'un rehberinde bu uçtaki 502 \"hibe gönderilemedi, yeni talep imzala\" demek. Eski talep bırakıldı, yeni bir talep imzalanıyor...",
+    claimUnansweredPatient: "     Bu cevap sürerse araç {limit} dakika sonra talebi ödenmeden düşmüş sayar ve yenisini kendisi imzalar.",
+    claimUnanswered: "Not: faucet {min} dakikadır bu talebin durumuna HTTP 502 veriyor; talep ödenmeden düşmüş olabilir. Bu böyle sürerse araç eski talebi bırakıp yenisini kendisi imzalar (en erken {limit}. dakikada; claim'i yeniden çalıştırman yeter). Beklemek istemezsen komutun sonuna --new ekle.",
+    claimNewForced: "     Kayıtlı eski talep bırakıldı (--new); yeni bir talep imzalanıyor. Eski talep ödendiyse hibesi zaten cüzdanındadır; bırakmak onu geri almaz.",
     transferFailedRetry: "     Faucet hibeyi gönderemedi (hiçbir şey ödenmedi); {sec} sn sonra yeni bir talep numarasıyla tekrar deneniyor ({attempt}/{max})...",
     transferFailed: "Faucet hibeyi gönderemedi; hiçbir şey ödenmedi. Birkaç dakika sonra claim'i yeniden çalıştır.",
     signingHeld: "Faucet şu an kimseye hibe göndermiyor; hiçbir şey ödenmedi. Biraz sonra claim'i yeniden çalıştır ya da --retry-minutes 180 ekle: araç faucet yeniden ödeyene kadar dener.",
@@ -950,10 +963,14 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimFail: "Faucet vermedi: {error}",
     claimUnknown: "Faucet sonucu belirsiz ({detail}). Aynı istek (nonce {nonce}) bir sonraki claim'de tekrar gönderilir; birkaç saat sonra claim'i yeniden çalıştır.",
     tooManyFails: "Üst üste {n} oturum olmadı; ağ ya da miner'lar şu an çok yoğun olabilir. Ücret boşa gitmesin diye durduruldu; 30–60 dakika sonra tekrar dene.",
+    tooManyFree: "Üst üste {n} kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı. Bloklar dolu ve bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip {more} ekleyip tekrar dene.",
+    tooManyFreeTipped: "Üst üste {n} kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı. Ağ şu an çok sıkışık; bahşişin yeterli, daha yükseği sırayı öne almaz. 30–60 dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
+    tooManyUnsent: "Üst üste {n} kanal açılamadı; hiçbiri ağa gönderilemedi, ödeme ya da ücret çıkmadı. Sorun bağlanılan düğümde ya da miner'larda olabilir: birkaç dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
     congested: "Ağ şu an çok yoğun: son 2 saatte miner'lara açılan kanalların yalnız %{pct}'i ödendi ({paid} ödendi, {bad} olmadı; FLOPScan). Böyle zamanlarda oturumların çoğu iadeyle biter ve ağ ücreti boşa gider; 30–60 dakika sonra denemeni öneririz.",
     congestedAsk: "Yine de devam edilsin mi? (e/h)",
     congestedYes: "--yes ile çalışırken ağ bu kadar yoğunken başlamıyor (yine de denemek için --ignore-busy).",
     summary: "Özet: {ok} oturum tamam, {fail} olmadı. Harcanan: {spent} FLOP. Ağ ücretleri: ~{fees} FLOP. Bakiye: {before} → {after} FLOP.",
+    summaryLocked: "Tamamlanmayan {n} kanalda {amount} FLOP kilitli: pencere bitince iade edilebilir (recover --send ya da sonraki spend; iade ücreti tutardan yüksekse ücret düşene kadar bekler).",
     summaryReturned: "Bu arada eski kanallardan {amount} FLOP geri geldi (bakiyeye eklendi, ücret hesabına katılmadı).",
     summaryUnasked: "Bu arada cüzdana ~{amount} FLOP geldi (büyük olasılıkla sırada bekleyen faucet hibesi; ücret hesabına katılmadı).",
     summaryCompute: "İşlenen hesaplama: {gn} G_n, voucher ≈ {voucher}. Voucher işlenen hesaplamaya göre yazılır, ödediğin tutara göre değil (16 Aralık'taki ağ yükseltmesinden beri); faucet hibesi ise ödemenin 2 katı.",
@@ -976,6 +993,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     badOption: "Anlaşılmayan seçenek: {names}. Yazımı kontrol et; seçenek adı iki tireyle başlar (ör. --max-per-session 3). Tüm seçenekler: node kfa.mjs --help",
     badExtra: "Komutta anlaşılmayan kelime var: {words}. Her seçenek adı iki tireyle başlar ve tek değer alır (ör. --budget 5); --prompt metnini tırnak içine yaz.",
     badAmount: "{name} için bir FLOP tutarı yaz, ör. 3 ya da 0.9 (yazılan: \"{value}\").",
+    badTip: "--tip için 0 ile {max} arasında bir FLOP tutarı yaz, ör. 0.3 (yazılan: \"{value}\").",
+    tipNote: "Bahşiş: kanal açma işlemine {tip} FLOP eklenir (ağ ücretine ek). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; ~{enough} FLOP'un üstündeki bahşiş sırayı öne almaz. Değiştirmek için komutun sonuna ör. --tip 0.2, kapatmak için --tip 0 ekle.",
+    tipOff: "Bahşiş kapalı (--tip 0): bloklar doluyken işlemler bloğa giremeyebilir.",
     badInt: "{name} için pozitif bir tam sayı yaz, ör. 5 (yazılan: \"{value}\").",
     passwordPrompt: "Cüzdan (DID) parolası (yazarken görünmez): ",
     badPassword: "Cüzdan açılamadı: parola yanlış ya da dosya bozuk.",
@@ -1040,6 +1060,7 @@ Commands:
 
 Options:
   --keystore <file>         flop-wallet-*.json from DID Studio (needed except for miners)
+  --rpc <wss://...>         the network endpoint to connect to (the official one when left out; a backup: wss://flop-testnet-rpc.publicnode.com)
   --budget <FLOP>           spend: most to pay miners in this run (default 0.2)
   --per-session <FLOP>      spend: payment per session (default 0.05)
   --max-per-session <FLOP>  most per session; a miner asking more is skipped (default 0.5, at least --per-session)
@@ -1054,10 +1075,12 @@ Options:
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
   --all                     show every skipped miner
   --retry-minutes <min>     claim: while the faucet is busy or empty, keep trying for this many minutes (at most 720)
+  --new                     claim: drops the saved request and signs a new one (when a request stays "queued" for hours and is not paid)
   --no-wait                 spend: do not wait to refund a stuck channel (run recover later)
   --ignore-fees             spend: spend even while network fees are high (otherwise --yes does not start)
   --ignore-busy             spend: start even while the network is very busy (most sessions ending in refunds; by default it does not start under --yes)
   --max-fee-multiplier <x>  spend: the SDK's fee multiplier ceiling (default 50; at most 100), if you accept high fees
+  --tip <FLOP>              spend, recover: the tip added to a channel open (default 0.1; 0 turns it off, at most 1). While blocks are full an untipped transaction does not get in; above ~0.05 a tip adds no priority. A refund gets at most 0.1
   --send                    recover: submit (otherwise only shows)
   --wait                    recover: wait until refundable, then submit
   --yes                     start without asking
@@ -1146,11 +1169,17 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     longStopping: "Stopping: the channel is closed once the running turn ends (up to ~10 min, until it can pay for the work done). Press Ctrl+C again to quit at once (then recover refunds the channel).",
     longFrozen: "An earlier channel open is not final yet; no new channel was opened. Try again in a few minutes.",
     longNoOpen: "     No channel was opened ({error}); nothing was paid, trying the next miner.",
+    longOldRecord: "     No channel was opened: the record of an earlier transaction could not be settled, because the connected node no longer keeps the blocks of that time. Nothing was paid. Run once through a node that keeps old blocks: add --rpc {rpc} to the end of the command.",
+    oldRecordSettled: "     The record of a channel open left by an earlier run was settled: that transaction never got into a block, and nothing was paid.",
     longOpenUnconfirmed: "     The open transaction was sent, but the network finalizes blocks late, so its outcome was not confirmed in time ({error}); the miner was asked nothing.",
     longUnconfirmed: "[{n}] The channel open could not be confirmed; not the miner's fault, the network is slow. If the channel opened, the payment stays locked and is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
     unsignedSpend: "     No channel was opened: the RPC endpoint's view of the chain is behind right now, so FLOP's SDK did not sign ({error}). Nothing was sent and no fee was paid; trying again in {sec} s.",
     unsignedStop: "The RPC endpoint's view of the chain was behind {n} times in a row; nothing was paid. Run again in a few minutes; if it keeps happening, add --rpc {rpc} to the end of the command to use another endpoint.",
     longOpenFailedTx: "     The channel could not open ({error}); nothing was escrowed, but the open transaction's fee was paid. Trying the next miner.",
+    longOpenDead: "     The channel could not open: its transaction did not get into a block in time, the network is congested ({error}). Nothing was paid; trying the next miner.",
+    longOpenSettling: "     The chain does not show the channel. Waiting until the open transaction's lifetime is over (~{sec} s); then the definite result is shown.",
+    longOpenLost: "     Settled: the open transaction did not get into a block (the network is congested), so no channel opened. Nothing was paid; trying the next miner.",
+    longOpenedLate: "[{n}] The channel opened, but its confirmation came too late for the session to start; not the miner's fault, the network is slow. The payment is locked in the channel and is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
     longNeedsTable: "--turns works with the data table; it cannot be combined with --prompt or --input-tokens 0.",
     badTurns: "--turns takes a whole number from 2 to {max} (got: {value}).",
     badParallel: "--parallel takes a whole number from 1 to {max} (got: {value}).",
@@ -1197,6 +1226,10 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimDropped: "     The faucet dropped the queued claim without paying it; asking again with a new claim number...",
     claimHeld: "     The claim is in the faucet's queue, but its last answer is different: {detail}. The grant may still arrive; watching the balance and asking again with the same request in {min} min (about {left} more minutes)...",
     claimLastAnswer: "     The faucet's last answer: {detail}",
+    claimDead: "     For {min} minutes the faucet has answered this request's status with HTTP 502 and has not once said it is queued or paid. In FLOP's guide a 502 on that endpoint means \"the grant could not be sent, sign a new request\". The old request was dropped, a new one is being signed...",
+    claimUnansweredPatient: "     If this answer goes on, after {limit} minutes the tool counts the request as dropped unpaid and signs a new one by itself.",
+    claimUnanswered: "Note: for {min} minutes the faucet has answered this request's status with HTTP 502; the request may have been dropped unpaid. If this goes on, the tool drops the old request and signs a new one by itself (at minute {limit} at the earliest; just run claim again). To skip the wait, add --new to the command.",
+    claimNewForced: "     The saved request was dropped (--new); a new one is being signed. If the old one was paid, its grant is already in your wallet; dropping the request does not take it back.",
     transferFailedRetry: "     The faucet could not send the grant (nothing was paid); trying again with a new claim number in {sec} s ({attempt}/{max})...",
     transferFailed: "The faucet could not send the grant; nothing was paid. Run claim again in a few minutes.",
     signingHeld: "The faucet is not sending grants to anyone right now; nothing was paid. Run claim again a little later, or add --retry-minutes 180: the tool keeps trying until the faucet pays again.",
@@ -1261,10 +1294,14 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimFail: "Faucet refused: {error}",
     claimUnknown: "Faucet outcome unknown ({detail}). The same request (nonce {nonce}) is sent again on the next claim; run claim again in a few hours.",
     tooManyFails: "{n} failed sessions in a row; the network or the miners may be very busy right now. Stopped so fees are not wasted; try again in 30–60 minutes.",
+    tooManyFree: "{n} channels in a row could not open; none of them cost a payment or a fee. Blocks are full and your tip is too low to get into one: add --tip {more} to the command and try again.",
+    tooManyFreeTipped: "{n} channels in a row could not open; none of them cost a payment or a fee. The network is very busy right now; your tip is enough, and a higher one does not move an open further ahead. Try again in 30–60 minutes; if it keeps happening, add --rpc {rpc} to the command to use another endpoint.",
+    tooManyUnsent: "{n} channels in a row could not open; none of them was sent to the network, so no payment or fee left the wallet. The connected node or the miners may be the problem: try again in a few minutes; if it keeps happening, add --rpc {rpc} to the end of the command to use another endpoint.",
     congested: "The network is very busy right now: only {pct}% of the channels opened to miners in the last 2 hours were paid ({paid} paid, {bad} failed; FLOPScan). At such times most sessions end in a refund and the network fees are lost; we suggest trying again in 30–60 minutes.",
     congestedAsk: "Continue anyway? (y/n)",
     congestedYes: "With --yes it does not start while the network is this busy (to try anyway, add --ignore-busy).",
     summary: "Summary: {ok} sessions done, {fail} failed. Spent: {spent} FLOP. Network fees: ~{fees} FLOP. Balance: {before} → {after} FLOP.",
+    summaryLocked: "{amount} FLOP is locked in {n} unfinished channel(s): refundable once the window ends (recover --send or the next spend; while the refund fee is above the amount, it waits for fees to fall).",
     summaryReturned: "Meanwhile {amount} FLOP came back from earlier channels (in the balance, left out of the fees).",
     summaryUnasked: "Meanwhile ~{amount} FLOP arrived in the wallet (most likely a faucet grant that was still queued; left out of the fees).",
     summaryCompute: "Compute processed: {gn} G_n, vouchers ≈ {voucher}. Vouchers follow the compute processed, not the amount paid (since the network upgrade of 16 December); the faucet grant is twice the payment.",
@@ -1287,6 +1324,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     badOption: "Unknown option: {names}. Check the spelling; option names start with two dashes (e.g. --max-per-session 3). All options: node kfa.mjs --help --lang en",
     badExtra: "The command has words the tool does not understand: {words}. Each option name starts with two dashes and takes one value (e.g. --budget 5); put the --prompt text in quotes.",
     badAmount: "Write a FLOP amount for {name}, e.g. 3 or 0.9 (got \"{value}\").",
+    badTip: "--tip takes a FLOP amount from 0 to {max}, e.g. 0.3 (got \"{value}\").",
+    tipNote: "Tip: {tip} FLOP is added to a channel open (on top of the network fee). While blocks are full an untipped transaction does not get into one; a tip above ~{enough} FLOP does not move it further ahead. To change it add e.g. --tip 0.2 to the command, to turn it off --tip 0.",
+    tipOff: "The tip is off (--tip 0): while blocks are full, transactions may not get into a block.",
     badInt: "Write a positive whole number for {name}, e.g. 5 (got \"{value}\").",
     passwordPrompt: "Wallet (DID) password (hidden): ",
     badPassword: "Could not open the wallet: wrong password or a damaged file.",
@@ -1379,6 +1419,37 @@ export function nextClaimNonce(nowMs, floor = 0n) {
 }
 
 /**
+ * The count of bare 502s about a claim's receipt after one more answer to its status read: { since, reads }, or
+ * undefined when there is none. A bare 502 (no reason in its body: a gateway's page, an empty answer) adds to the
+ * count. "Pending" (202), "paid" (200), a 502 that names its reason and "receipt unknown" (404) are answers of their
+ * own and end it. Anything else (busy, rate limited, blocked at the edge, another 5xx) says nothing about the claim
+ * and leaves the count as it is.
+ */
+export function receiptAnswerCount(count, status, body, nowMs) {
+  let said = null;
+  try {
+    said = JSON.parse(body);
+  } catch { /* a gateway's page */ }
+  if (status === 502 && typeof said?.reason !== "string") {
+    const valid = count !== null && typeof count === "object" && Number.isFinite(count.since) && Number.isSafeInteger(count.reads) && count.reads > 0;
+    return valid ? { since: count.since, reads: count.reads + 1 } : { since: nowMs, reads: 1 };
+  }
+  return [200, 202, 404, 502].includes(status) ? undefined : count;
+}
+
+/**
+ * For how many minutes a claim's receipt has been answered by bare 502s, once that is past doubt: at least `reads` such
+ * answers over at least `ms`. Otherwise null. The faucet answers so about a claim it took and then dropped unpaid
+ * (24–25 December), and the SDK reports that as "still pending" for as long as it is asked.
+ */
+export function deadReceiptMinutes(count, nowMs, { ms, reads }) {
+  if (count === null || typeof count !== "object") return null;
+  if (Number.isFinite(count.since) === false || Number.isSafeInteger(count.reads) === false || count.reads < reads) return null;
+  const waited = nowMs - count.since;
+  return waited >= ms ? Math.round(waited / 60e3) : null;
+}
+
+/**
  * fetch() for a claim run, with three things the SDK's faucet client leaves to its caller:
  * - /chain is read once per `ttlMs`: network and genesis cannot change within a run, and every request counts toward the
  *   faucet's edge rate limit;
@@ -1387,7 +1458,8 @@ export function nextClaimNonce(nowMs, floor = 0n) {
  *   claim itself has to get past "capacity full" every time it is sent, its receipt does not, and the receipt shows at
  *   once that the faucet paid or dropped the claim. So a claim with a receipt is not sent again: the SDK gets the
  *   receipt back and goes on asking for the result. Every other time the claim does go out, in case the faucet lost it.
- *   The SDK reports any other answer about a receipt as "still pending"; `receipts.told(status, body)` gets it as it is.
+ *   The SDK reports any other answer about a receipt as "still pending"; `receipts.told(status, body)` gets it as it is,
+ *   and `receipts.heard(status, body)`, when there is one, gets every answer about a receipt, the good ones too.
  */
 export function claimFetch(inner, receipts, { ttlMs = 30 * 60e3, answerMs = 60e3, now = () => Date.now() } = {}) {
   let chain = null;
@@ -1442,10 +1514,13 @@ export function claimFetch(inner, receipts, { ttlMs = 30 * 60e3, answerMs = 60e3
       return answer;
     }
     const { status, body, answer } = await send(input, init);
-    if (status >= 400 && url.pathname.endsWith("/agent-claims/status")) {
-      receipts.told(status, body);
-      // "receipt_unknown": only the claim itself can tell now.
-      if (status === 404) receipts.forget(String(new Headers(init?.headers).get("authorization")).replace(/^Bearer /i, ""));
+    if (url.pathname.endsWith("/agent-claims/status")) {
+      receipts.heard?.(status, body);
+      if (status >= 400) {
+        receipts.told(status, body);
+        // "receipt_unknown": only the claim itself can tell now.
+        if (status === 404) receipts.forget(String(new Headers(init?.headers).get("authorization")).replace(/^Bearer /i, ""));
+      }
     }
     return answer;
   };
