@@ -24,7 +24,7 @@ import {
 } from "./lib.mjs";
 import { taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "./tasks.mjs";
 
-export const VERSION = "0.1.29";
+export const VERSION = "0.1.30";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 // Community WebSocket endpoints, tried in this order only when the official one does not connect and no --rpc was
 // given (the official one dropped about a third of its connections from 20 December). The SDK refuses any chain but
@@ -252,9 +252,13 @@ const CLAIM_FOLLOW_MS = 5 * 60e3; // --retry-minutes: how long one claim is foll
 // flop.network/llms.txt lists 502 on the status read as transfer_failed (final, unpaid: sign a higher nonce), but the
 // answer can come without its reason, and the SDK then reports "still pending" for as long as it is asked. On 24–25
 // December a claim the faucet took during its signing holds stayed "queued" overnight while the faucet paid others; a
-// new nonce was paid in its first run. Half an hour and five such answers, with no "pending" or "paid" between them,
-// are far past a gateway's hiccup; the count is kept with the claim, so it carries from one run to the next.
-const DEAD_RECEIPT_MS = 30 * 60e3;
+// new nonce was paid in its first run. Until 0.1.29 the tool waited half an hour. On 27–28 December the faucet took
+// eight of one wallet's claims in 13.7 hours and paid none; in others' logs (flop-labs/network #4279, #4422) a claim
+// turned to 502 about two minutes after the faucet took it, and most grants came within four minutes. Following a dead
+// receipt sends fewer than half as many claims as asking anew, so five minutes and five such answers, with no "pending"
+// or "paid" between them, are enough. Now and then a claim is paid after its 502s: the balance goes on being watched for
+// it (`dropped`). The count is kept with the claim, so it carries from one run to the next.
+const DEAD_RECEIPT_MS = 5 * 60e3;
 const DEAD_RECEIPT_READS = 5;
 // The faucet out of funds (HTTP 503 low_balance, Retry-After 600): the same request goes again after its Retry-After,
 // up to this long. The IP's 3 grants a day (HTTP 429 ip_daily_budget): waited until the slot frees, or this long.
@@ -1859,6 +1863,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
   let nonce = journal.data.faucet?.nonce ?? nextClaimNonce(deps.now(), lastSent);
   let raised = false;
   let queued = false; // the faucet took this nonce: it stays until a final answer
+  let dropped = false; // a claim the faucet took was given up in this run: its grant can still come late
   let answered = null; // the last answer about a queued claim that was neither "queued" nor "busy", shown once
   let aboutReceipt = null; // the faucet's last answer to the receipt that was neither "pending" nor "paid", as it was
   let attempt = 1;
@@ -1928,6 +1933,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
     log(t("claimDead", { min }));
     nonce = nextClaimNonce(deps.now(), BigInt(nonce));
     queued = false;
+    dropped = true;
     answered = null;
     aboutReceipt = null;
   };
@@ -1947,7 +1953,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
       const pace = () => Math.max(IP_COOLDOWN_SECONDS, Math.ceil(claimPace(kind, r) - (["queued", "failed"].includes(kind) ? deps.now() - askedAt : 0) / 1000));
       if (kind === "ok") break;
       if (kind === "queued") queued = true;
-      if ((queued || startedWithSaved) && startBalance !== null) {
+      if ((queued || dropped || startedWithSaved) && startBalance !== null) {
         const now = await balanceProbe();
         if (now !== null && now - startBalance >= GRANT_SEEN_RAW) {
           landed = now - startBalance;
@@ -1974,7 +1980,7 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
         queued = false;
         continue;
       }
-      if (kind === "cap" && queued) {
+      if (kind === "cap" && (queued || dropped)) {
         // "No spend since the last grant" right after a queued claim usually means that claim was just paid.
         if (r.reason === "agent_spend_missing" && startBalance !== null) landed = await grantSeen(balanceProbe, startBalance);
         if (landed !== null) break;

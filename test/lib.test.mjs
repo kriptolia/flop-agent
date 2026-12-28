@@ -409,7 +409,7 @@ test("receiptAnswerCount counts bare 502s about a receipt; pending, paid, a name
   }
 });
 
-test("deadReceiptMinutes: a claim is given up only past both the half hour and the five answers", () => {
+test("deadReceiptMinutes: a claim is given up only past both the time and the five answers", () => {
   const T = 1_800_000_000_000;
   const rule = { ms: 30 * 60e3, reads: 5 };
   assert.equal(deadReceiptMinutes({ since: T, reads: 5 }, T + 30 * 60e3, rule), 30);
@@ -956,7 +956,7 @@ test("0.1.29: the new options are known, and their words are there in both langu
     assert.notEqual(tr(key), en(key), `${key} is said in each language`);
   }
   for (const t of [tr, en]) {
-    const usage = t("usage", { version: "0.1.29" });
+    const usage = t("usage", { version: "0.1.30" });
     assert.match(usage, /^  skip {5}\S/m);
     assert.match(usage, /^  --skip-miner <\w+> +miners, spend: /m);
     assert.match(usage, /^  --long-window +spend: /m);

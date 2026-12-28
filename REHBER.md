@@ -1,7 +1,7 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 27 Aralık 2026 · araç sürümü 0.1.29 · [English guide](GUIDE.md)
+Son güncelleme: 28 Aralık 2026 · araç sürümü 0.1.30 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
@@ -115,7 +115,7 @@ node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
 
 - DID parolanı sorar; yazarken ekranda hiçbir şey görünmez (normal), yazıp Enter'a bas.
 - İlk talepte 5 FLOP gelir. Sonraki talepler için önceki hibeden sonra bağımsız miner'lara en az 0,425 FLOP ödemenin kesinleşmiş olması yeter; 24 saat beklemek gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP. Cüzdan başına 24 saatte en çok 100 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe.
-- Faucet talebi sıraya alırsa ("Faucet talebi sıraya aldı") araç sonucu makbuzuyla sorar ve hibe gelene kadar bekler. Faucet'in kapasitesi doluysa aynı talebi birkaç kez yeniden gönderir. Yoğun saatlerde faucet sıradaki talepleri ödemeden bırakabiliyor; araç bunu hemen görüp yenisini gönderir (0.1.26). Faucet bunu söylemeden bırakırsa, yani talebin durumu sorulduğunda yalnız HTTP 502 verirse, araç yarım saat sonra eski talebi bırakıp yenisini kendisi imzalar; beklemeden bırakmak için komutun sonuna `--new` ekle (0.1.28). Aynı talep iki kez ödenmez.
+- Faucet talebi sıraya alırsa ("Faucet talebi sıraya aldı") araç sonucu makbuzuyla sorar ve hibe gelene kadar bekler. Faucet'in kapasitesi doluysa aynı talebi birkaç kez yeniden gönderir. Yoğun saatlerde faucet sıradaki talepleri ödemeden bırakabiliyor; araç bunu hemen görüp yenisini gönderir (0.1.26). Faucet bunu söylemeden bırakırsa, yani talebin durumu sorulduğunda yalnız HTTP 502 verirse, araç 5 dakika sonra eski talebi bırakıp yenisini kendisi imzalar (0.1.30; 0.1.28 ve 0.1.29 yarım saat bekliyordu); beklemeden bırakmak için komutun sonuna `--new` ekle. Aynı talep iki kez ödenmez.
 - Terminal kullanmak istemezsen aynı talebi DID Studio'nun 3. adımından da yapabilirsin. İki yoldan birini kullan.
 
 Faucet uzun süre "meşgul" diyorsa sabırlı modu kullan. Araç verdiğin süre boyunca faucet'in söylediği aralıklarla dener (aşağıdaki komutta 3 saat; geceye bırakacaksan 600 yaz, en çok 720) ve hibe gelince kendisi durur; erken durdurmak için Ctrl+C. Terminal penceresini kapatma. Mac'te araç bilgisayarı uyanık tutar (kapağı kapatma); Windows'ta bilgisayar fişe takılı kalsın ve uykuya geçmesin:
@@ -337,6 +337,8 @@ Araç her kanalı açmadan önce bilgisayarındaki bir kayıt defterine yazar (`
 
 Yeni sürüm çıkınca araç komutun sonunda "Yeni sürüm var" diye yazar. FLOP ağı güncellenip aracın eski sürümü çalışamazsa da "FLOP ağı güncellendi … Aracı güncelle" der. İkisinde de:
 
+28 Aralık: 0.1.30 yalnız `claim`'i değiştirir: faucet'in ödemeden düşürdüğü talep yarım saat yerine 5 dakikada bırakılır. 0.1.29 da çalışmaya devam eder.
+
 27 Aralık: 0.1.29 FLOP'un SDK 0.19.0 sürümüyle çalışır ve kanal işlemlerini 32 blok ömürle imzalar (ağ yavaşken açılışların doğrulanamaması yüzünden; aşağıda "Sık karşılaşılanlar"). Ağ aynı (runtime 1014058); 0.1.24 ve sonrası işlem yapmaya devam eder, ama ağ yavaşken açılışları boşa gidebilir.
 
 21 Aralık: ağ yeni sürüme (runtime 1014058) geçti; 0.1.24 öncesi sürümler artık işlem yapamıyor ("FLOP ağı güncellendi … Aracı güncelle" yazar). 0.1.24 FLOP'un yeni SDK'sıyla (0.18.0) çalışır.
@@ -393,7 +395,7 @@ node kfa.mjs --version
 - **"Faucet'in önündeki Cloudflare bu bağlantıyı engelledi"** (HTTP 403): istekler faucet'e ulaşmadan engelleniyor. Tekrar tekrar denemek işe yaramaz; birkaç saat sonra bir kez dene, sürerse FLOP'un düzeltmesi gerekir.
 - **"Faucet'in kapasitesi dolu" / "Faucet meşgul"**: faucet yoğun saatlerde bu cevabı sık veriyor; hiçbir şey ödenmemiştir. Kapasite doluysa araç aynı talebi yeniden gönderir, faucet'in kuyruğu doluysa yeni bir talep numarasıyla dener (FLOP'un tarifi). Daha uzun denemesi için komutun sonuna `--retry-minutes 180` ekle (3. adım; geceye bırakacaksan 600). Olmazsa birkaç saat sonra tekrar dene. Önceki hibenin tamamını harcaman gerekmiyor; bir ücretli oturum yeterli.
 - **"Talep faucet'in sırasında"**: faucet talebini aldı ve sıraya koydu; hibe sırası gelince cüzdana gönderilir. Araç birkaç dakika bekler; o arada gelmezse birkaç dakika sonra `claim`'i yeniden çalıştır: araç aynı talebi sorar ve sonucu gösterir. Çift hibe olmaz. Faucet talebi ödemeden sıradan düşürürse ("Faucet hibeyi gönderemedi, hiçbir şey ödenmedi") araç bunu yazar ve yeni bir numarayla yeniden ister; yoğun saatlerde bu birkaç kez olabilir. En kolayı `--retry-minutes 180`: araç hibe gelene kadar kendisi sürdürür.
-- **"Faucet … dakikadır bu talebin durumuna HTTP 502 veriyor"** (0.1.28): faucet talebi sıraya almış ama ödemeden düşürmüş, bunu da aracın okuyabileceği bir cevapla söylemiyor: talebin durumu sorulduğunda yalnızca HTTP 502 geliyor. 24–25 Aralık'taki faucet kesintisinde bir talep bütün gece böyle "sırada" göründü; yeni imzalanan talep ilk çalıştırmada ödendi. FLOP'un rehberinde bu uçtaki 502 "hibe gönderilemedi, yeni talep imzala" demek. Araç bu cevabı en az yarım saat boyunca ve en az beş kez alır, arada "sırada" ya da "ödendi" cevabı hiç gelmezse eski talebi bırakır ve yenisini kendisi imzalar; `claim`'i yeniden çalıştırman ya da `--retry-minutes` ile açık bırakman yeter. Beklemek istemezsen komutun sonuna `--new` ekle: kayıtlı talebi hemen bırakır. Eski talep ödendiyse hibesi zaten cüzdanındadır; bırakmak onu geri almaz. 0.1.27 ve öncesi bu takılmadan kendiliğinden çıkamaz; aracı güncelle.
+- **"Faucet … dakikadır bu talebin durumuna HTTP 502 veriyor"** (0.1.28): faucet talebi sıraya almış ama ödemeden düşürmüş, bunu da aracın okuyabileceği bir cevapla söylemiyor: talebin durumu sorulduğunda yalnızca HTTP 502 geliyor. 24–25 Aralık'taki faucet kesintisinde bir talep bütün gece böyle "sırada" göründü; yeni imzalanan talep ilk çalıştırmada ödendi. FLOP'un rehberinde bu uçtaki 502 "hibe gönderilemedi, yeni talep imzala" demek. 27–28 Aralık'ta bir cüzdanda 13,7 saatte 8 talep sıraya alındı, hiçbiri ödenmedi; faucet yoğunken bu sık oluyor. Araç bu cevabı en az 5 dakika boyunca ve en az beş kez alır (0.1.30; öncesinde yarım saat), arada "sırada" ya da "ödendi" cevabı hiç gelmezse eski talebi bırakır ve yenisini kendisi imzalar; `claim`'i yeniden çalıştırman ya da `--retry-minutes` ile açık bırakman yeter. Beklemek istemezsen komutun sonuna `--new` ekle: kayıtlı talebi hemen bırakır. Eski talep ödendiyse hibesi zaten cüzdanındadır; bırakmak onu geri almaz. Geç ödenirse de araç bunu bakiyeden görür. 0.1.27 ve öncesi bu takılmadan kendiliğinden çıkamaz; aracı güncelle.
 - **"Faucet sonucu belirsiz"**: talebin kayıtlı kalır ve bir sonraki `claim`'de aynen gönderilir; çift hibe olmaz.
 - **"Faucet şu an kimseye hibe göndermiyor"**: faucet ödemeleri bir süre durdurmuş (22 Aralık'ta birkaç dakika sürdü); hiçbir şey ödenmedi. `--retry-minutes 180` ile araç bekleyip kendisi sürdürür.
 - **"Hibe cüzdana geldi … (talep sıradaydı)"**: faucet talebini sıraya almıştı; sonraki cevaplar "kapasite dolu" olsa da hibe bakiyeye geldi, araç bunu görüp durdu.

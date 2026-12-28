@@ -3451,7 +3451,7 @@ test("claim with the SDK's own faucet client: a claim is followed by its receipt
   }
 });
 
-test("claim: a receipt answered by bare 502s for half an hour is a dropped claim; the tool says so and signs a new one", async () => {
+test("claim: a receipt answered by bare 502s for five minutes is a dropped claim; the tool says so and signs a new one", async () => {
   // 24–25 December: the faucet took a claim, dropped it unpaid and answered its status with a gateway's 502 overnight.
   const { claimTestnetAgentFunds } = await import("@flop-labs/sdk");
   const [r1, r2] = ["1", "2"].map((d) => `0x${d.repeat(32)}`);
@@ -3463,11 +3463,10 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
   const realFetch = globalThis.fetch;
   /**
    * A faucet that takes the first claim with receipt r1 and answers its status with `status()`; a claim with any other
-   * nonce gets r2, and `after()` answers its status (paid, unless told otherwise). Every status read takes 6 minutes of
+   * nonce gets r2, and `after()` answers its status (paid, unless told otherwise). Every status read takes `minutes` of
    * the clock.
    */
-  const faucetOf = (w, status, after = () => paid) => {
-    const minutes = 6;
+  const faucetOf = (w, status, after = () => paid, minutes = 6) => {
     const asked = [];
     let first = null;
     globalThis.fetch = async (input, init) => {
@@ -3498,25 +3497,84 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
   const noncesOf = (asked) => [...new Set(asked.filter((x) => /^\d+$/.test(x)))];
   const DROPPED = /Faucet (\d+) dakikadır bu talebin durumuna HTTP 502 veriyor; sırada olduğunu ya da ödendiğini bir kez bile söylemedi\. FLOP'un rehberinde bu uçtaki 502 "hibe gönderilemedi, yeni talep imzala" demek\. Eski talep bırakıldı, yeni bir talep imzalanıyor/;
   try {
-    // One patient run: bare 502s for half an hour, then the old claim is dropped and the new one is paid.
+    // One patient run: five bare 502s over more than five minutes, then the old claim is dropped and the new one is paid.
     const w = sdkWorld();
     const asked = faucetOf(w, () => bare);
     const { code, out } = await run(w, ["claim", "--keystore", keystore, "--retry-minutes", "120"]);
     assert.equal(code, 0, out);
     const said = DROPPED.exec(out);
     assert.ok(said !== null, out);
-    assert.ok(Number(said[1]) >= 30 && Number(said[1]) <= 37, `${said[1]} minutes`);
+    assert.ok(Number(said[1]) >= 24 && Number(said[1]) <= 25, `${said[1]} minutes`);
     assert.equal((out.match(/Faucet'in son cevabı: HTTP 502/g) ?? []).length, 1, out);
-    assert.equal((out.match(/Bu cevap sürerse araç 30 dakika sonra talebi ödenmeden düşmüş sayar ve yenisini kendisi imzalar\./g) ?? []).length, 1, out);
+    assert.equal((out.match(/Bu cevap sürerse araç 5 dakika sonra talebi ödenmeden düşmüş sayar ve yenisini kendisi imzalar\./g) ?? []).length, 1, out);
     assert.ok(out.indexOf("Bu cevap sürerse") < out.indexOf("Eski talep bırakıldı"), "what will happen is said before it happens");
     assert.match(out, /Faucet kabul etti: 12 FLOP/);
     const nonces = noncesOf(asked);
     assert.equal(nonces.length, 2, "the old claim and one new one");
     assert.ok(BigInt(nonces[1]) > BigInt(nonces[0]), "the new claim signs a higher nonce");
-    assert.equal(asked.filter((x) => x === r1).length, 6, "five answers are not enough before the half hour is over; the sixth is past it");
+    assert.equal(asked.filter((x) => x === r1).length, 5, "long past five minutes, but four answers are not enough: the fifth is");
     assert.equal(asked.lastIndexOf(r1) < asked.indexOf(nonces[1]), true, "the dropped receipt is not asked about again");
     assert.equal(journalOf().faucet, null);
     assert.ok(BigInt(journalOf().lastClaimNonce) === BigInt(nonces[1]));
+
+    // At the real pace, a look a minute: given up five minutes after the first 502, not a minute sooner, and asked anew.
+    freshHome();
+    const q = sdkWorld();
+    const brisk = faucetOf(q, () => bare, undefined, 0.1);
+    const began = q.clock.ms;
+    const quick = await run(q, ["claim", "--keystore", keystore, "--retry-minutes", "60"]);
+    assert.equal(DROPPED.exec(quick.out)?.[1], "5", quick.out);
+    assert.match(quick.out, /Faucet kabul etti: 12 FLOP/);
+    assert.equal(brisk.filter((a) => a === r1).length, 6, "the first 502 and one a minute for five minutes");
+    assert.ok(q.clock.ms - began < 7 * 60e3, `${(q.clock.ms - began) / 60e3} minutes to the grant`);
+
+    // The dropped claim is paid after all while the new one only meets "capacity full": the balance shows it.
+    freshHome();
+    const o = sdkWorld();
+    faucetOf(o, () => bare, undefined, 0.1);
+    const taken = globalThis.fetch;
+    let oldNonce = null;
+    const refused = [];
+    globalThis.fetch = async (input, init) => {
+      const posted = new URL(input).pathname.endsWith("/agent-claims") ? JSON.parse(init.body).nonce : null;
+      oldNonce ??= posted;
+      if (posted === null || posted === oldNonce) return taken(input, init);
+      refused.push(posted);
+      if (refused.length === 4) o.chain.balance += parseFlop("10");
+      assert.ok(refused.length < 12, "the grant is in the wallet; the claim goes on being sent");
+      return new Response(JSON.stringify({ success: false, reason: "faucet_busy", queue: "busy", error: "Claim capacity full. This attempt was not forwarded." }), { status: 503, headers: { "retry-after": "28" } });
+    };
+    const landed = await run(o, ["claim", "--keystore", keystore, "--retry-minutes", "60"]);
+    assert.equal(landed.code, 0, landed.out);
+    assert.equal((landed.out.match(/Eski talep bırakıldı/g) ?? []).length, 1, landed.out);
+    assert.match(landed.out, /Hibe cüzdana geldi: \+10(?:\.0+)? FLOP/);
+    assert.equal(journalOf().faucet, null);
+    assert.equal(journalOf().lastClaimNonce, refused[0], "the next claim is signed above the newest nonce");
+
+    // The faucet refuses the new claim because the old one was just paid; the balance shows that a little later.
+    freshHome();
+    const p = sdkWorld();
+    faucetOf(p, () => bare, undefined, 0.1);
+    const inner = globalThis.fetch;
+    let firstNonce = null;
+    let said403 = false;
+    const { sleep } = p.deps;
+    p.deps.sleep = async (ms) => {
+      if (said403) p.chain.balance += parseFlop("10");
+      said403 = false;
+      return sleep(ms);
+    };
+    globalThis.fetch = async (input, init) => {
+      const posted = new URL(input).pathname.endsWith("/agent-claims") ? JSON.parse(init.body).nonce : null;
+      firstNonce ??= posted;
+      if (posted === null || posted === firstNonce) return inner(input, init);
+      said403 = true;
+      return new Response(JSON.stringify({ success: false, reason: "agent_spend_missing", error: "No settled spend since the last grant" }), { status: 403 });
+    };
+    const other = await run(p, ["claim", "--keystore", keystore, "--retry-minutes", "60"]);
+    assert.equal(other.code, 0, other.out);
+    assert.match(other.out, /Hibe cüzdana geldi: \+10(?:\.0+)? FLOP/);
+    assert.equal(journalOf().faucet, null);
 
     // Plain runs: the count is kept with the claim. A later run takes one more look, and that look decides.
     freshHome();
@@ -3526,7 +3584,7 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
     const again = faucetOf(v, () => looks.shift() ?? bare, () => slow.shift() ?? paid);
     const first = await run(v, ["claim", "--keystore", keystore]);
     assert.match(first.out, /Talep faucet'in sırasında; hibe sırası gelince bu cüzdana gönderilir\./);
-    assert.match(first.out, /Not: faucet \d+ dakikadır bu talebin durumuna HTTP 502 veriyor; talep ödenmeden düşmüş olabilir\. Bu böyle sürerse araç eski talebi bırakıp yenisini kendisi imzalar \(en erken 30\. dakikada; claim'i yeniden çalıştırman yeter\)\. Beklemek istemezsen komutun sonuna --new ekle\./, first.out);
+    assert.match(first.out, /Not: faucet \d+ dakikadır bu talebin durumuna HTTP 502 veriyor; talep ödenmeden düşmüş olabilir\. Bu böyle sürerse araç eski talebi bırakıp yenisini kendisi imzalar \(en erken 5\. dakikada; claim'i yeniden çalıştırman yeter\)\. Beklemek istemezsen komutun sonuna --new ekle\./, first.out);
     assert.doesNotMatch(first.out, /Eski talep bırakıldı/);
     const kept = journalOf().faucet;
     assert.equal(kept.receipt, r1);
@@ -3537,7 +3595,7 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
     const second = await run(v, ["claim", "--keystore", keystore]);
     assert.match(second.out, DROPPED, second.out);
     assert.match(second.out, /Faucet kabul etti: 12 FLOP/);
-    assert.equal(again.slice(before).filter((x) => x === r1).length, 2, "long past the half hour, but the fourth answer is not the fifth: two fresh looks, then it is given up");
+    assert.equal(again.slice(before).filter((x) => x === r1).length, 2, "long past the five minutes, but the fourth answer is not the fifth: two fresh looks, then it is given up");
     assert.equal(noncesOf(again).length, 2);
     assert.equal(again.slice(before).filter((x) => x === r2).length, 4, "paid at the new claim's fourth try");
 
@@ -3578,7 +3636,7 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
     assert.equal(mixed.length, 0, "given up at the fifth bare answer: the busy and limited ones are not counted, their minutes are");
     assert.equal(noisy.filter((a) => a === r1).length, 8, "and the old receipt is not asked about again");
     assert.equal((through.out.match(/Faucet'in son cevabı: /g) ?? []).length, 3, through.out); // 502, the rate limit, 502 again
-    assert.equal((through.out.match(/Bu cevap sürerse araç 30 dakika sonra/g) ?? []).length, 1, "what the tool will do is said once");
+    assert.equal((through.out.match(/Bu cevap sürerse araç 5 dakika sonra/g) ?? []).length, 1, "what the tool will do is said once");
 
     // One bare 502 is not yet worth a line to the user: the note comes with the second.
     freshHome();
@@ -3597,7 +3655,7 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
     await run(z, ["claim", "--keystore", keystore]);
     const stuck = journalOf();
     assert.equal(stuck.faucet.receipt, r1);
-    stuck.faucet.unanswered = { since: z.clock.ms - 20 * 60e3, reads: 9 };
+    stuck.faucet.unanswered = { since: z.clock.ms - 60e3, reads: 9 };
     writeFileSync(join(home, `journal-${agent.address}.json`), JSON.stringify(stuck));
     const r3 = `0x${"3".repeat(32)}`;
     const about = [bare, paid];
@@ -3612,7 +3670,7 @@ test("claim: a receipt answered by bare 502s for half an hour is a dropped claim
         posts++;
         answer = pending(r3); // the faucet queued the claim anew
       } else {
-        z.clock.ms += 6 * 60e3;
+        z.clock.ms += 2 * 60e3; // one more look at the old receipt stays under the five minutes, one at the new one would not
         answer = receipt === r1 ? bare : about.shift();
         if (answer === paid) z.chain.balance += parseFlop("12");
       }
