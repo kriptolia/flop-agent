@@ -8,8 +8,8 @@ import { randomBytes } from "node:crypto";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, decodeAddress, blake2AsHex } from "@polkadot/util-crypto";
 import { u8aToHex, hexToU8a } from "@polkadot/util";
-import { deps, main, VERSION, inputTokensFor, minerFetch, fleetOf, evaluateMiners, tippedApi, outcomeWithoutHistory } from "../kfa.mjs";
-import { TESTNET_GENESIS, parseFlop } from "../lib.mjs";
+import { deps, main, VERSION, inputTokensFor, minerFetch, fleetOf, evaluateMiners, tippedApi, outcomeWithoutHistory, minerKeyOf, pickable, priceOf, longTableTokens, signedEraOf } from "../kfa.mjs";
+import { TESTNET_GENESIS, parseFlop, turnGnEstimate, attentionPerMillion } from "../lib.mjs";
 import { TASKS, taskAt, taskOffset, taskSummary, estimateTokens } from "../tasks.mjs";
 
 await cryptoWaitReady();
@@ -83,6 +83,8 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       return json(rec);
     }
     if (u === "https://gateway.testnet.flop.network/v1/models") {
+      // net.catalog: another catalog for this world (an object, or a function that answers or throws).
+      if (net.catalog !== undefined) return typeof net.catalog === "function" ? net.catalog() : json(net.catalog);
       return json({ data: [{ id: "qwen/qwen3-8b", "x-flop": { price_sources: [{ miner_address: GOOD.address, flop_per_gn: "0.00000002", gn_per_completion_token: "30", gn_per_prompt_token: "30" }] } }] });
     }
     if (u.startsWith("https://api.github.com/")) {
@@ -94,6 +96,13 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       net.asked.push(u);
       if (net.directory === undefined) throw new TypeError("fetch failed");
       const { pathname, searchParams: q } = new URL(u);
+      // The directory's full list, with the miners it does not call ready: net.directoryAll (rows, or a function that
+      // answers); a directory without it fails that one request.
+      if (pathname === "/api/miners") {
+        assert.equal(q.get("all"), "1");
+        if (net.directoryAll === undefined) throw new TypeError("fetch failed");
+        return typeof net.directoryAll === "function" ? net.directoryAll() : json({ data: net.directoryAll, miners: net.directoryAll });
+      }
       assert.equal(pathname, "/api/miner-endpoints");
       return json({ ok: true, data: net.directory.slice(Number(q.get("offset")), Number(q.get("offset")) + Number(q.get("limit"))) });
     }
@@ -107,7 +116,7 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       return json({
         genesis_hash: TESTNET_GENESIS.slice(2), account_id: bare(p.account), enclave_key: "00".repeat(32), ready: true,
         model_identity: {
-          requested_slug: "qwen/qwen3-8b", registry_model: "Qwen/Qwen3-8B", registry_version: "1", model_hash: "11".repeat(32), precision: 2,
+          requested_slug: p.model ?? "qwen/qwen3-8b", registry_model: "Qwen/Qwen3-8B", registry_version: "1", model_hash: "11".repeat(32), precision: 2,
           decode_policy_hash: "22".repeat(32), measured_root: "33".repeat(32), backend_model_name: "qwen3-8b",
         },
         image: { version: "0.1.544", revision: "e574b0f" }, signature: "00".repeat(64),
@@ -430,13 +439,44 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
       const openFee = OPEN_FEE + tip;
       const record = { channel, miner: cfg.miner, sessionSeed: "0xsecretseed", state: "opening", escrow: escrow.toString(), maxTurns: cfg.maxTurns, turns: 0 };
       await cfg.journal.putChannel(record);
+      // longState.lateOpen(cfg): the open goes the SDK's real way, through the submitter's prepare() and send(), and the
+      // SDK's watch of it ends before the chain says how it went (the stand-in submitter's prepare(), further down).
+      const lateOpen = typeof longState.lateOpen === "function" ? longState.lateOpen(cfg) : null;
+      if (lateOpen) {
+        const prepared = await cfg.submitter.prepare("computeChannel", "openChannel", [cfg.miner, {
+          ...lateOpen, events: [{ section: "computeChannel", method: "ChannelOpened", data: { channelId: channel, escrow: escrow.toString() } }],
+        }]);
+        // Like the SDK's JournaledSubmitter: journaled with the hash and the era prepare() gave, before it is broadcast.
+        const entry = {
+          kind: "open", channel, status: "pending", txHash: prepared.txHash, signer: prepared.signer, accountNonce: prepared.accountNonce.toString(),
+          eraBirth: prepared.eraBirth.toString(), eraPeriod: prepared.eraPeriod.toString(), amount: escrow.toString(),
+        };
+        cfg.journal.entries.push(entry);
+        try {
+          const result = await prepared.send();
+          assert.equal(result.txHash, prepared.txHash);
+          assert.match(result.blockHash, /^0xblock\d+$/);
+          assert.deepEqual(result.events.map((e) => `${e.section}.${e.method}`), ["computeChannel.ChannelOpened"]);
+          assert.equal(result.events[0].data.channelId, channel);
+          entry.status = "succeeded";
+        } catch (error) {
+          // Only a finalized failure is an outcome (its fee is paid, no channel exists); anything else may still land.
+          const final = error?.code === "TRANSACTION_FINALIZED_FAILED";
+          entry.status = final ? "failed" : "ambiguous";
+          if (final) {
+            chain.balance -= openFee;
+            this.neverOpened = { ...record, state: "closed", note: "never opened" };
+          }
+          throw error;
+        }
+      }
       const failedOpen = typeof longState.openTxFails === "function" ? longState.openTxFails(cfg) : null;
       const refusedOpen = typeof longState.openRefused === "function" ? longState.openRefused(cfg) : null;
       // Sent, never included before its era ended, and the SDK's reconcile already says so ("dead").
       const deadOpen = typeof longState.openDead === "function" ? longState.openDead(cfg) : null;
       // longState.journalTx: journaled as the SDK does it, with the transaction's hash, nonce and era.
       const spend = { kind: "open", channel, status: "pending", ...(longState.journalTx ? { txHash: u8aToHex(randomBytes(32)), signer: agent.address, accountNonce: String(chain.nonce ?? 0), eraBirth: String(chain.block), eraPeriod: "64" } : {}) };
-      if (refusedOpen === null || failedOpen) cfg.journal.entries.push(spend);
+      if (lateOpen === null && (refusedOpen === null || failedOpen)) cfg.journal.entries.push(spend);
       if (failedOpen || refusedOpen || deadOpen) {
         // Included with a dispatch error: the fee is paid, no channel exists; reconcile() closes the record.
         // Refused by the submitter before signing: nothing was broadcast, so not even a fee.
@@ -599,6 +639,39 @@ function world({ github = null, sessions = [], faucet = [], flopscanDown = false
         // kfa hands the submitter the api its transactions are built from (with the run's tip on them).
         constructor(api, signer, waitForFinality) { assert.equal(waitForFinality, true); Object.assign(this, { api, signer }); }
         get payer() { return this.signer.address; }
+        /**
+         * Like the SDK's prepare(): the spend is signed with a 64-block era born at the finalized head, and send() watches
+         * it for a while and then calls its outcome unknown. `plan` (longState.lateOpen): { landsAfter: the block of the
+         * era it gets into, or null for none; failed: its call fails there; watchMs: how long the SDK watches (this
+         * world's chain makes a block every 1.16 s, so the default 58 s is 50 blocks) }.
+         */
+        async prepare(pallet, method, [miner, plan]) {
+          assert.equal(`${pallet}.${method}`, "computeChannel.openChannel");
+          const spend = { txHash: u8aToHex(randomBytes(32)), signer: this.signer.address, accountNonce: BigInt(chain.nonce ?? 0), eraBirth: chain.block, eraPeriod: 64n };
+          const sent = { ...spend, miner, landsAt: plan.landsAfter === null ? null : spend.eraBirth + BigInt(plan.landsAfter), failed: plan.failed === true, events: plan.events };
+          return { ...spend, feeBound: undefined, send: async () => {
+            assert.equal(sent.sentAt, undefined, "broadcast once");
+            sent.sentAt = chain.block;
+            longState.sent = [...(longState.sent ?? []), sent];
+            await deps.sleep(plan.watchMs ?? 58_000);
+            throw Object.assign(new Error(`Transaction outcome unconfirmed (Timeout, ${spend.txHash}); reconcile finalized state before retrying the original intent`), { code: "TRANSACTION_UNCONFIRMED", status: "Timeout", txHash: spend.txHash });
+          } };
+        }
+      },
+      // The SDK's look at the finalized blocks of a spend's era, on this world's chain (longState.sent: what was broadcast).
+      finalizedView: async () => ({ block: chain.block }),
+      finalizedTransactionOutcome: async (_api, view, tx, accepts) => {
+        const birth = BigInt(tx.eraBirth);
+        const death = birth + BigInt(tx.eraPeriod);
+        const last = view.block < death ? view.block : death;
+        longState.scans = [...(longState.scans ?? []), { from: birth + 1n, to: last }];
+        const sent = (longState.sent ?? []).find((x) => x.txHash === tx.txHash);
+        if (sent && sent.landsAt !== null && sent.landsAt > birth && sent.landsAt <= last) {
+          const blockHash = `0xblock${sent.landsAt}`;
+          if (sent.failed) return { phase: "failed", blockHash };
+          return accepts(sent.events) ? { phase: "finalized", blockHash } : { phase: "conflict", blockHash };
+        }
+        return view.block >= death ? { phase: "dead" } : { phase: "pending" };
       },
       ComputeChannelChainClient: ChainClient,
       LongSession, FileSpendJournal, createLongSessionRuntime, reconcileSpendJournal, MinerTurnRejectedError,
@@ -2902,12 +2975,12 @@ test("miners come from every page of the GitHub threads and, for --turns only, f
   const listed = [...new Set(w.net.probes)].filter((u) => u.includes("example.org"));
   assert.deepEqual(listed.sort(), ["https://listed1.example.org", "https://listed5.example.org", THIRD.endpoint].sort(), "the operator's own post counts first");
   const askedDirectory = () => w.net.asked.filter((u) => u.startsWith("https://hayesfloptribe.com/")).length;
-  assert.equal(askedDirectory(), 2, "two pages");
+  assert.equal(askedDirectory(), 3, "two pages, and the full list (which this directory does not give)");
   await run(w, minersLong());
-  assert.equal(askedDirectory(), 2, "kept for an hour");
+  assert.equal(askedDirectory(), 3, "kept for an hour");
   w.clock.ms += 61 * 60e3;
   await run(w, minersLong());
-  assert.equal(askedDirectory(), 4);
+  assert.equal(askedDirectory(), 6);
   const before = w.net.asked.length;
   await run(w, minersLong("--no-github"));
   assert.equal(w.net.asked.length, before);
@@ -4493,16 +4566,17 @@ test("tippedApi: the tip goes into what the SDK signs and sends, for channel cal
   // The calls the SDK sends at once: tx.signAndSend(signer, callback), with options or without anything.
   const cb = () => {};
   const refund = tipped.tx.computeChannel.timeout("0xchannel");
+  // (Since 0.1.29 they also get the tool's short lifetime: 32 blocks in place of the library's own.)
   await refund.signAndSend("pair", cb);
-  assert.deepEqual(refund.sentWith, { tip });
+  assert.deepEqual(refund.sentWith, { era: 32, tip });
   assert.equal(refund.callback, cb);
   const withOptions = tipped.tx.computeChannel.timeout("0xchannel");
   await withOptions.signAndSend("pair", { nonce: 3, tip: 1n }, cb);
-  assert.deepEqual(withOptions.sentWith, { nonce: 3, tip }, "the run's tip, not another");
+  assert.deepEqual(withOptions.sentWith, { nonce: 3, era: 32, tip }, "the run's tip, not another");
   assert.equal(withOptions.callback, cb);
   const bare = tipped.tx.computeChannel.timeout("0xchannel");
   await bare.signAndSend("pair");
-  assert.deepEqual(bare.sentWith, { tip });
+  assert.deepEqual(bare.sentWith, { era: 32, tip });
   assert.equal(bare.callback, undefined);
   // Another pallet's calls are left alone, and so is everything else.
   const remark = tipped.tx.system.remark("x");
@@ -4513,8 +4587,9 @@ test("tippedApi: the tip goes into what the SDK signs and sends, for channel cal
   assert.equal(tipped.registry, api.registry);
   assert.equal(tipped.genesisHash, "0xgen");
   assert.deepEqual(tipped.at("0xabc"), { hash: "0xabc", mine: true }, "the api's methods run on the api itself");
-  // No tip: the api itself, untouched.
-  assert.equal(tippedApi(api, 0n), api);
+  // No tip and no lifetime of the tool's: the api itself, untouched. The lifetime alone is a reason to wrap.
+  assert.equal(tippedApi(api, 0n, undefined, 0), api);
+  assert.notEqual(tippedApi(api, 0n), api);
   // An api without calls (a chain that cannot build them) stays usable.
   assert.equal(tippedApi({ registry: 1 }, tip).tx, undefined);
 });
@@ -4572,7 +4647,7 @@ test("--turns: an open that got into a block with an error paid its fee and its 
   assert.equal(start - w.chain.balance, paid + 2n * (OPEN_FEE + parseFlop("0.1")));
 });
 
-test("the tip reaches every transaction the tool sends: a single-turn session's api and a refund's submitter build tipped calls", async () => {
+test("the tip and the 32-block lifetime reach every transaction the tool sends: a single-turn session's api and a refund's submitter build such calls", async () => {
   // A session without --turns: the SDK's direct session gets the api its transactions are built from.
   const single = tippingWorld(world);
   const direct = single.deps.sdk.runDirectSession;
@@ -4585,7 +4660,7 @@ test("the tip reaches every transaction the tool sends: a single-turn session's 
   } };
   const s = await run(single, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--ignore-fees"]);
   assert.equal(s.code, 0, s.out);
-  assert.deepEqual(seen, { tip: parseFlop("0.1") });
+  assert.deepEqual(seen, { era: 32, tip: parseFlop("0.1") });
   // A refund (recover --send): the chain client's submitter.
   const w = tippingWorld(() => longWorld({ failAt: 1 }));
   assert.equal((await run(w, longArgs())).code, 0);
@@ -4603,7 +4678,7 @@ test("the tip reaches every transaction the tool sends: a single-turn session's 
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 1);
   const refund = submitters.at(-1).api.tx.computeChannel.timeout(entry.channelId);
   await refund.signAndSend("pair", () => {});
-  assert.deepEqual(refund.sentWith, { tip: parseFlop("0.05") });
+  assert.deepEqual(refund.sentWith, { era: 32, tip: parseFlop("0.05") });
   // A refund is in no hurry: whatever an open carries, it gets 0.1 FLOP at most, and that is what its worth is
   // weighed with (a whole FLOP would be more than this channel holds).
   const w2 = tippingWorld(() => longWorld({ failAt: 1 }));
@@ -4624,7 +4699,7 @@ test("the tip reaches every transaction the tool sends: a single-turn session's 
   assert.equal(w2.calls.filter((c) => c[0] === "timeout").length, 1, dear.out);
   const calm = submitters2.at(-1).api.tx.computeChannel.timeout(entry2.channelId);
   await calm.signAndSend("pair", () => {});
-  assert.deepEqual(calm.sentWith, { tip: parseFlop("0.1") });
+  assert.deepEqual(calm.sentWith, { era: 32, tip: parseFlop("0.1") });
 });
 
 test("tippedApi: a tip given as a function is asked each time a transaction is built", async () => {
@@ -4832,4 +4907,599 @@ test("--turns: four opens in a row that were not even sent stop the run without 
   assert.match(out, /Üst üste 4 kanal açılamadı; hiçbiri ağa gönderilemedi, ödeme ya da ücret çıkmadı\. Sorun bağlanılan düğümde ya da miner'larda olabilir: birkaç dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc wss:\/\/flop-testnet-rpc\.publicnode\.com ekle\./);
   assert.doesNotMatch(out, /bahşişi yükselt|çok sıkışık|Ücret boşa gitmesin/);
   assert.equal(w.chain.balance, start);
+});
+
+// ---------- 0.1.29: the skip list, the directory's busy miners, the long window, a close answered 503 ----------
+
+const SPEND_TWO = () => ["spend", "--keystore", keystore, "--yes", "--no-github", "--budget", "0.21", "--sessions", "2", "--max-per-session", "0.2"];
+const paidMiners = (w) => w.calls.filter((c) => c[0] === "session").map((c) => c[1]);
+
+test("--skip-miner: a named miner is not asked, not ranked and not paid; the next one is", async () => {
+  const w = world();
+  const plain = await run(w, ["miners", "--no-github"]);
+  assert.match(plain.out, /^1\. miner08\.95-216-35-23\.sslip\.io/m);
+  assert.doesNotMatch(plain.out, /atlanan miner/);
+  w.net.probes.length = 0;
+  const skipped = await run(w, ["miners", "--no-github", "--all", "--skip-miner", GOOD.address]);
+  assert.equal(skipped.code, 0, skipped.out);
+  assert.match(skipped.out, /İsteğinle atlanan miner: 1 adres \(1 tanesi aday listesindeydi\)\. Bunlara istek gönderilmez, ödeme yapılmaz\./);
+  assert.doesNotMatch(skipped.out, /miner08\.95-216-35-23/, "in neither list");
+  assert.equal(w.net.probes.includes(GOOD.endpoint), false, "not even asked who it is");
+  assert.match(skipped.out, /^1\. miner02\.95-216-35-23\.sslip\.io/m);
+  // Paid sessions go past it too.
+  const { code, out } = await run(w, [...SPEND_TWO(), "--skip-miner", GOOD.address]);
+  assert.equal(code, 0, out);
+  assert.equal(paidMiners(w).length, 2, out);
+  assert.ok(paidMiners(w).every((miner) => miner === SECOND.address), out);
+  assert.equal(journalOf().channels.some((c) => c.miner === GOOD.address), false);
+  assert.equal(w.net.probes.includes(GOOD.endpoint), false);
+  // Without the option the same run pays it first.
+  const usual = world();
+  await run(usual, SPEND_TWO());
+  assert.equal(paidMiners(usual)[0], GOOD.address);
+});
+
+test("--skip-miner: several addresses, one that is on no list, and a mistyped one", async () => {
+  const w = world();
+  const stranger = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri("//KfaNobodysMiner").address;
+  const both = await run(w, ["miners", "--no-github", "--skip-miner", `${GOOD.address},${SECOND.address}, ${stranger}`]);
+  assert.match(both.out, /İsteğinle atlanan miner: 3 adres \(2 tanesi aday listesindeydi\)/);
+  assert.doesNotMatch(both.out, /miner0[28]\.95-216-35-23/);
+  assert.match((await run(w, ["miners", "--no-github", "--lang", "en", "--skip-miner", stranger])).out, /Miners skipped at your request: 1 \(0 of them were among the candidates\)\. They are not asked and not paid\./);
+  // A wrong character fails the address's own checksum: nothing is looked up and nobody is asked.
+  w.net.probes.length = 0;
+  const typo = `${GOOD.address.slice(0, -1)}${GOOD.address.endsWith("V") ? "W" : "V"}`;
+  assert.equal(minerKeyOf(typo), null, "the changed address is none");
+  for (const value of [typo, "5short", `${GOOD.address},oops`, `0x${"11".repeat(32)}`]) {
+    const bad = await run(w, ["miners", "--no-github", "--skip-miner", value]);
+    assert.equal(bad.code, 1, bad.out);
+    assert.match(bad.out, /--skip-miner için geçerli bir miner adresi yaz: 5 ile başlayan 48 karakterlik adres, eksiksiz \(yazılan: /);
+  }
+  const none = await run(w, ["miners", "--no-github", "--skip-miner"]);
+  assert.equal(none.code, 1);
+  assert.match(none.out, /--skip-miner için geçerli bir miner adresi yaz.*\(yazılan: -\)\./);
+  const spent = await run(w, [...SPEND_TWO(), "--skip-miner", typo]);
+  assert.equal(spent.code, 1);
+  assert.match(spent.out, /--skip-miner için geçerli bir miner adresi yaz/);
+  assert.equal(w.net.probes.length, 0);
+  assert.equal(paidMiners(w).length, 0);
+});
+
+test("skip: the kept list is shown, added to and taken from, and every later run leaves its miners out", async () => {
+  const w = world();
+  const cmd = (...args) => run(w, ["skip", ...args]);
+  const file = () => join(home, "skip-miners.json");
+  const kept = () => JSON.parse(readFileSync(file(), "utf8")).miners;
+  const empty = await cmd();
+  assert.equal(empty.code, 0);
+  assert.match(empty.out, /Atlama listen boş\. Eklemek için: node kfa\.mjs skip --add <miner adresi>/);
+  assert.equal(existsSync(file()), false, "looking writes nothing");
+  const added = await cmd("--add", GOOD.address);
+  assert.equal(added.code, 0, added.out);
+  assert.match(added.out, new RegExp(`Eklendi: ${GOOD.address}`));
+  assert.match(added.out, /Atlama listen \(1 miner\)\. Araç bunları hiç seçmez \(miners ve spend\):/);
+  assert.match(added.out, new RegExp(`^  ${GOOD.address}  \\(eklendi: 2026-11-30\\)$`, "m"));
+  assert.match(added.out, /Liste bu bilgisayarda tutulur: .*skip-miners\.json/);
+  assert.equal(statSync(file()).mode & 0o777, 0o600);
+  assert.deepEqual(kept().map((m) => m.address), [GOOD.address]);
+  assert.match((await cmd("--add", GOOD.address)).out, /Zaten listede/);
+  assert.equal(kept().length, 1);
+  // No option names it: the list alone keeps it out of the look and of the payments.
+  w.net.probes.length = 0;
+  const { code, out } = await run(w, SPEND_TWO());
+  assert.equal(code, 0, out);
+  assert.match(out, /İsteğinle atlanan miner: 1 adres \(1 tanesi aday listesindeydi\)/);
+  assert.equal(w.net.probes.includes(GOOD.endpoint), false);
+  assert.equal(paidMiners(w).length, 2, out);
+  assert.ok(paidMiners(w).every((miner) => miner === SECOND.address), out);
+  // The list and the option add up; one address named twice counts once.
+  assert.match((await run(w, ["miners", "--no-github", "--skip-miner", `${SECOND.address},${GOOD.address}`])).out, /İsteğinle atlanan miner: 2 adres \(2 tanesi/);
+  assert.match((await cmd("--lang", "en")).out, /Your skip list \(1 miners\)\. The tool never picks them/);
+  assert.match((await cmd("--remove", SECOND.address)).out, /Listede yok/);
+  assert.equal(kept().length, 1);
+  const removed = await cmd("--remove", GOOD.address);
+  assert.match(removed.out, new RegExp(`Listeden çıkarıldı: ${GOOD.address}`));
+  assert.match(removed.out, /Atlama listen boş/);
+  assert.match((await run(w, ["miners", "--no-github"])).out, /^1\. miner08\.95-216-35-23\.sslip\.io/m);
+  // Two in one go, then mistakes: they change nothing.
+  assert.match((await cmd("--add", `${GOOD.address},${SECOND.address}`)).out, /Atlama listen \(2 miner\)/);
+  const before = readFileSync(file(), "utf8");
+  assert.equal((await cmd("--add", GOOD.address, "--remove", GOOD.address)).code, 2);
+  for (const args of [["--add", "5short"], ["--add"], ["--remove"], ["--remove", `${SECOND.address},nope`]]) {
+    const wrong = await cmd(...args);
+    assert.equal(wrong.code, 1, wrong.out);
+    assert.match(wrong.out, /için geçerli bir miner adresi yaz/);
+  }
+  assert.equal(readFileSync(file(), "utf8"), before);
+});
+
+test("skip: a list that cannot be read stops the run instead of picking the miners it names", async () => {
+  const w = world();
+  const file = join(home, "skip-miners.json");
+  for (const text of ["{broken", '{"miners":"none"}', '{"miners":[{"address":"5short"}]}', '{"miners":[{}]}', "null"]) {
+    writeFileSync(file, text);
+    for (const args of [["miners", "--no-github"], SPEND_TWO(), ["skip"], ["skip", "--add", GOOD.address], ["skip", "--remove", GOOD.address]]) {
+      w.net.probes.length = 0;
+      const { code, out } = await run(w, args);
+      assert.equal(code, 1, out);
+      assert.match(out, /Atlama listesi okunamadı: .*skip-miners\.json\. Araç bu listeyi okuyamadan miner seçmez/);
+      assert.equal(w.net.probes.length, 0);
+    }
+    assert.equal(readFileSync(file, "utf8"), text, "left as it is");
+  }
+  assert.equal(paidMiners(w).length, 0);
+  // Commands that pick no miner go on.
+  assert.equal((await run(w, ["status", "--keystore", keystore])).code, 0);
+});
+
+test("skip: even a look that still names a skipped miner does not get it paid", async () => {
+  const keys = new Set([minerKeyOf(GOOD.address)]);
+  assert.equal(pickable(GOOD.address, keys), false);
+  assert.equal(pickable(SECOND.address, keys), true);
+  assert.equal(pickable("5short", keys), true, "what is no address is on no list; its own proof keeps it out");
+  assert.equal(minerKeyOf(GOOD.address), u8aToHex(decodeAddress(GOOD.address)));
+  const w = world();
+  // As if a miner on the skip list had got into the ranking after all: first in it, with places to spare.
+  w.deps.spread = (miners) => [{ ...miners[0], address: GOOD.address, endpoint: GOOD.endpoint }, ...miners];
+  const { code, out } = await run(w, [...SPEND_TWO(), "--skip-miner", GOOD.address]);
+  assert.equal(code, 0, out);
+  assert.equal(paidMiners(w).length, 2, out);
+  assert.ok(paidMiners(w).every((miner) => miner === SECOND.address), out);
+  // The same look without the list pays whoever is first in it.
+  const usual = world();
+  usual.deps.spread = w.deps.spread;
+  await run(usual, SPEND_TWO());
+  assert.equal(paidMiners(usual)[0], GOOD.address);
+});
+
+test("--turns: the directory's full list adds the miners it calls busy; without it the ready ones stand", async () => {
+  const w = world({ github: "no miners here" });
+  const other = (n) => new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri(`//KfaBusy${n}`).address;
+  const busy = (n, more = {}) => ({ miner: other(n), endpoint: `https://busy${n}.example.org`, ready: false, statusReason: "max_concurrency", settled6h: 40, model: "qwen/qwen3-14b", ...more });
+  w.net.directory = [{ miner: other(1), endpoint: "https://busy1.example.org", ready: true, model: "qwen/qwen3-14b" }];
+  w.net.directoryAll = [
+    busy(1, { ready: true, statusReason: "ok" }), busy(2), busy(3, { statusReason: "slots_full" }), busy(4, { statusReason: "temporarily_paused", settled6h: "12" }),
+    busy(5, { statusReason: "timeout" }), busy(6, { settled6h: 0 }), busy(7, { model: "qwen/qwen3-8b" }), busy(8, { endpoint: "http://busy8.example.org" }),
+    busy(9, { statusReason: undefined }), busy(10, { settled6h: undefined }), busy(11, { statusReason: "worker_not_ready" }), busy(12, { model: "qwen/qwen3-32b-fp8" }),
+    null, "text", busy(2),
+  ];
+  const asked = () => [...new Set(w.net.probes)].filter((u) => u.includes("example.org")).sort();
+  const first = await run(w, minersLong());
+  assert.equal(first.code, 0, first.out);
+  assert.match(first.out, /Topluluk miner rehberinden 5 yeni miner adresi eklendi \(büyük modeller\)\./);
+  assert.deepEqual(asked(), [1, 12, 2, 3, 4].map((n) => `https://busy${n}.example.org`).sort());
+  assert.ok(w.net.asked.some((u) => u === "https://hayesfloptribe.com/api/miners?all=1"));
+  // An answer that is no list, one that fails, one that is far too long: the ready ones are looked at as before.
+  const big = `{"data":[${JSON.stringify(busy(2))}],"pad":"${"x".repeat(33 * 1024 * 1024)}"}`;
+  for (const answer of [() => new Response("<html>busy</html>"), () => new Response("{}", { status: 503 }), () => new Response('{"data":"none"}'), () => new Response(big)]) {
+    w.clock.ms += 61 * 60e3;
+    w.net.probes.length = 0;
+    w.net.directoryAll = answer;
+    const out = (await run(w, minersLong())).out;
+    assert.match(out, /Topluluk miner rehberinden 1 yeni miner adresi eklendi/);
+    assert.deepEqual(asked(), ["https://busy1.example.org"]);
+  }
+  // A single question needs no more miners: the directory is not asked at all.
+  const before = w.net.asked.length;
+  w.clock.ms += 61 * 60e3;
+  await run(w, ["miners"]);
+  assert.ok(w.net.asked.slice(before).every((u) => u.startsWith("https://api.github.com/")));
+});
+
+test("spend --turns uses a miner the directory lists as busy, once its own proof, the chain and FLOPScan agree", async () => {
+  const w = world({ github: "no miners here" });
+  w.api.consts.computeChannel.unconsentedReservationTariff = TARIFF;
+  w.chain.balance = parseFlop("10");
+  w.net.directory = [];
+  w.net.directoryAll = [{ miner: THIRD.address, endpoint: THIRD.endpoint, ready: false, statusReason: "max_concurrency", settled6h: 77, model: "qwen/qwen3-14b" }];
+  w.capacities.set(THIRD.address, PLENTY(w));
+  const args = ["spend", "--keystore", keystore, "--yes", "--turns", "3", "--sessions", "1", "--budget", "1", "--max-per-session", "0.6"];
+  // On the skip list it is left alone, busy or not.
+  const skipped = await run(w, [...args, "--skip-miner", THIRD.address]);
+  assert.equal(w.longState.opened.length, 0, skipped.out);
+  assert.equal(w.net.probes.includes(THIRD.endpoint), false);
+  const { code, out } = await run(w, args);
+  assert.equal(code, 0, out);
+  assert.deepEqual(w.longState.opened.map((o) => o.miner), [THIRD.address], out);
+  assert.match(out, /Tamam ✓/);
+});
+
+test("--long-window: a channel's window may be twice as long, as far as the runtime lets it, and more turns fit", async () => {
+  const plan = async (allowed, ...more) => {
+    const w = longWorld();
+    w.chain.balance = parseFlop("50");
+    if (allowed === null) delete w.api.consts.computeChannel.maxUnconsentedSessionBlocks;
+    else w.api.consts.computeChannel.maxUnconsentedSessionBlocks = allowed;
+    w.capacities.set(GOOD.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 4000n, free: 30000n, fits: true });
+    const { code, out } = await run(w, longArgs("--turns", "40", "--max-per-session", "20", "--budget", "20", ...more));
+    assert.equal(code, 0, out);
+    const said = /çok turlu: (\d+) tur planlandı · pencere (\d+) blok/.exec(out);
+    assert.ok(said, out);
+    return { out, cfg: w.longState.cfg, turns: Number(said[1]), window: Number(said[2]) };
+  };
+  const usual = await plan(14336);
+  assert.ok(usual.window > 3000 && usual.window <= 3600 && usual.cfg.windowSeconds === usual.window, `${usual.window}`);
+  assert.doesNotMatch(usual.out, /Uzun pencere/);
+  const long = await plan(14336, "--long-window");
+  // Three hours hold 6171 blocks of 1.75 s: the window stops there, below the 7200 the switch allows, and the line says so.
+  assert.ok(long.window > 3600 && long.window <= 6171 && long.cfg.windowSeconds === long.window, `${long.window}`);
+  assert.ok(long.turns >= usual.turns + 5, `${usual.turns} → ${long.turns} turns`);
+  assert.equal(long.cfg.maxTurns, long.turns + 3);
+  assert.ok(long.cfg.minChannelPlanck > usual.cfg.minChannelPlanck, "the longer window costs its own floor");
+  assert.match(long.out, /Uzun pencere açık: bir oturumun kanalı en çok 6171 blok \(~3\.0 saat\) açık kalabilir\. Daha çok tur sığar; oturum ödemesi büyüyebilir, sınırı yine --max-per-session\./);
+  // The runtime's own limit stands above ours; a runtime that names none keeps the usual window.
+  const capped = await plan(5000, "--long-window");
+  assert.ok(capped.window > 3600 && capped.window <= 5000, `${capped.window}`);
+  assert.match(capped.out, /en çok 5000 blok \(~2\.4 saat\)/);
+  const short = await plan(3000, "--long-window");
+  assert.ok(short.window <= 3000, `${short.window}`);
+  const unnamed = await plan(null, "--long-window");
+  assert.ok(unnamed.window <= 3600, `${unnamed.window}`);
+  // The next command starts from the usual window again.
+  const after = await plan(14336);
+  assert.equal(after.window, usual.window);
+});
+
+test("--long-window is a switch for multi-turn sessions: a value after it, or no --turns, is said and nothing starts", async () => {
+  const w = longWorld();
+  w.api.consts.computeChannel.maxUnconsentedSessionBlocks = 14336;
+  const noTurns = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--long-window"]);
+  assert.equal(noTurns.code, 1);
+  assert.match(noTurns.out, /--long-window yalnız çok turlu oturumlarla çalışır: komuta --turns 12 de ekle\./);
+  const valued = await run(w, longArgs("--long-window", "7200"));
+  assert.equal(valued.code, 1);
+  assert.match(valued.out, /--long-window değer almaz: yalnız --long-window yaz \(yazılan: 7200\)\./);
+  assert.match((await run(w, ["miners", "--no-github", "--long-window", "--lang", "en"])).out, /--long-window works with multi-turn sessions only: add --turns 12 to the command too\./);
+  assert.equal(w.longState.opened.length, 0);
+  assert.equal(paidMiners(w).length, 0);
+  // What the plan asks: how long a session may take, never more than the three hours a session is sized for.
+  const asked = [];
+  w.deps.confirm = async (question) => {
+    asked.push(question);
+    return false;
+  };
+  await run(w, longArgs().filter((a) => a !== "--yes"));
+  await run(w, longArgs("--long-window").filter((a) => a !== "--yes"));
+  assert.match(asked[0], /^Plan: çok turlu oturumlar \(her biri yaklaşık 3 tur, en çok 1\.8 saat\)/);
+  assert.match(asked[1], /^Plan: çok turlu oturumlar \(her biri yaklaşık 3 tur, en çok 3\.0 saat\)/);
+  // miners shows the same plans without paying.
+  const rate = { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 4000n, free: 30000n, fits: true };
+  w.capacities.set(GOOD.address, rate);
+  const turnsOf = (out) => Number(/miner08.* (\d+) tur ~\d+ dk, voucher/.exec(out)?.[1]);
+  const usual = turnsOf((await run(w, ["miners", "--no-github", "--turns", "40", "--max-per-session", "20"])).out);
+  const longer = turnsOf((await run(w, ["miners", "--no-github", "--turns", "40", "--max-per-session", "20", "--long-window"])).out);
+  assert.ok(usual >= 2 && longer >= usual + 5, `${usual} → ${longer}`);
+});
+
+test("a close the worker answers with 503 goes back to the SDK at once: from 0.19.0 it sends the same close again itself", async () => {
+  const { computeChannel: cc } = await import("@flop-labs/sdk");
+  assert.equal(typeof cc.MinerHttpError, "function", "the SDK that tells a refused close's status (0.19.0)");
+  const asked = [];
+  const answers = [];
+  const w = world();
+  Object.assign(deps, w.deps, {
+    fetch: async (url) => {
+      asked.push(new URL(url).pathname);
+      const answer = answers.shift();
+      if (answer instanceof Error) throw answer;
+      return new Response(answer[1], { status: answer[0], headers: answer[2] ?? {} });
+    },
+  });
+  deps.sdk = { ...w.deps.sdk, computeChannel: { ...w.deps.sdk.computeChannel, signSessionRequest: cc.signSessionRequest } };
+  const channelId = new Uint8Array(32).fill(7);
+  const key = { publicKey: new Uint8Array(32).fill(8), sign: () => new Uint8Array(64).fill(9) };
+  const wire = minerFetch({ key, channelId, challenge: null });
+  const send = (path) => wire(`https://miner.example.com/session/${path}`, { method: "POST", body: "{}", headers: cc.signSessionRequest(key, channelId, "POST", `/session/${path}`, "{}", "aa".repeat(32)) });
+  const stopping = [503, '{"error":"running turn is still stopping; retry the close"}', { "retry-after": "5" }];
+  answers.push(stopping, [200, "{}"]);
+  const from = w.clock.ms;
+  const first = await send("close");
+  assert.equal(first.status, 503);
+  assert.equal(await first.text(), stopping[1], "with what the worker said");
+  assert.deepEqual(asked, ["/session/close"], "asked once");
+  assert.equal(w.clock.ms, from, "and not waited out here");
+  assert.equal((await send("close")).status, 200);
+  // A miner that is away in another way is still waited for here: the SDK takes those answers for the last word.
+  asked.length = 0;
+  answers.push([502, "bad gateway"], new TypeError("fetch failed"), [429, "slow down"], [200, "{}"]);
+  assert.equal((await send("close")).status, 200);
+  assert.deepEqual(asked, Array(4).fill("/session/close"));
+  // An open and an ack are repeated through a 503 as before.
+  for (const path of ["open", "ack"]) {
+    asked.length = 0;
+    answers.push([503, "{}"], [200, "{}"]);
+    assert.equal((await send(path)).status, 200, path);
+    assert.deepEqual(asked, [`/session/${path}`, `/session/${path}`]);
+  }
+  assert.equal(answers.length, 0);
+});
+
+// ---------- 0.1.29: a miner is priced by its model, also when the gateway catalog does not name it ----------
+
+const planOf = (out) => {
+  const said = /çok turlu: (\d+) tur planlandı · pencere (\d+) blok.*?hedef ~(\d+) G_n/.exec(out);
+  assert.ok(said, out);
+  return { turns: Number(said[1]), window: Number(said[2]), targetGn: Number(said[3]) };
+};
+// One planned turn of a multi-turn session as kfa sizes it: the table, its question, most of the history room and a 256-token reply.
+const plannedTurnGn = (model, gnPerToken, context = 40960) => {
+  const promptTokens = longTableTokens(context, 256, null) + 600 + Math.round(3500 * 0.75);
+  return Number(turnGnEstimate({ gnPerToken: BigInt(gnPerToken), attention: attentionPerMillion(model, BigInt(gnPerToken)), promptTokens, completionTokens: 256 }));
+};
+const priced = (address, gn) => ({ miner_address: address, flop_per_gn: "0.00000002", gn_per_completion_token: String(gn), gn_per_prompt_token: String(gn) });
+
+test("--turns: a miner the gateway catalog does not price is planned at its model's G_n per token, a 4B one at 9 and not at the 14B figure", async () => {
+  const plan = async (model, catalog) => {
+    const w = longWorld();
+    w.proofs.set(GOOD.endpoint, () => ({ account: GOOD.address, model }));
+    w.net.catalog = catalog;
+    const { code, out } = await run(w, longArgs());
+    assert.equal(code, 0, out);
+    return planOf(out);
+  };
+  // Named by no catalog: the network's figure for the model's name. Until 0.1.29 this was the 14B figure for every model.
+  assert.equal(plannedTurnGn("qwen/qwen3-4b", 9), 690716);
+  assert.equal(plannedTurnGn("qwen/qwen3-4b", 30), 1435817);
+  const small = await plan("qwen/qwen3-4b", { data: [] });
+  assert.deepEqual([small.turns, small.targetGn], [3, 3 * 690716]);
+  const large = await plan("qwen/qwen3-14b", { data: [] });
+  assert.equal(large.targetGn, 3 * plannedTurnGn("qwen/qwen3-14b", 30));
+  assert.ok(small.window < large.window, `${small.window} < ${large.window}: fewer G_n need a shorter window`);
+  const mid = await plan("qwen/qwen3-8b", { data: [] });
+  assert.equal(mid.targetGn, 3 * plannedTurnGn("qwen/qwen3-8b", 17));
+  // A catalog that cannot be read at all: the same figures.
+  assert.equal((await plan("qwen/qwen3-4b", () => { throw new TypeError("fetch failed"); })).targetGn, 3 * 690716);
+  // The catalog prices the model for other miners: what most of them charge, whatever the case of the model's name there.
+  const others = (...gn) => ({ data: [{ id: "Qwen/Qwen3-4B", "x-flop": { price_sources: gn.map((g, i) => priced([SECOND, THIRD, DEAD][i].address, g)) } }] });
+  assert.equal((await plan("qwen/qwen3-4b", others(11, 13, 11))).targetGn, 3 * plannedTurnGn("qwen/qwen3-4b", 11));
+  assert.equal((await plan("qwen/qwen3-4b", others(11, 13))).targetGn, 3 * plannedTurnGn("qwen/qwen3-4b", 13), "one against one: the higher figure");
+  // Its own entry there comes first.
+  const own = { data: [{ id: "qwen/qwen3-4b", "x-flop": { price_sources: [priced(GOOD.address, 20), priced(SECOND.address, 11), priced(THIRD.address, 11)] } }] };
+  assert.equal((await plan("qwen/qwen3-4b", own)).targetGn, 3 * plannedTurnGn("qwen/qwen3-4b", 20));
+  // A model neither the catalog nor the table knows keeps the default, with the context of an unknown model.
+  assert.equal((await plan("acme/mystery-9b", { data: [] })).targetGn, 3 * plannedTurnGn("acme/mystery-9b", 30, 16384));
+});
+
+test("priceOf: the miner's own catalog entry, else its model's price there, else the model's figure by name, else the default; one question is sized by it too", async () => {
+  const own = { flopPerGn: 20000000000n, gnPerToken: 21n };
+  const catalog = new Map([["5Fminer|qwen/qwen3-4b", own]]);
+  catalog.models = new Map([["qwen/qwen3-4b", { flopPerGn: 20000000000n, gnPerToken: 11n }]]);
+  assert.equal(priceOf(catalog, "5Fminer", "qwen/qwen3-4b"), own);
+  assert.equal(priceOf(catalog, "5Fother", "qwen/qwen3-4b").gnPerToken, 11n);
+  assert.equal(priceOf(catalog, "5Fother", "Qwen/Qwen3-4B").gnPerToken, 11n, "the model's name in any case");
+  assert.equal(priceOf(catalog, "5Fother", "qwen/qwen3-8b").gnPerToken, 17n, "a model the catalog does not price: by its name");
+  for (const none of [undefined, null, new Map()]) {
+    assert.equal(priceOf(none, "5Fother", "qwen/qwen3-4b").gnPerToken, 9n);
+    assert.equal(priceOf(none, "5Fother", "qwen/qwen3-32b-fp8").gnPerToken, 66n);
+    assert.equal(priceOf(none, "5Fother", "qwen/qwen3-14b").gnPerToken, 30n);
+    assert.deepEqual(priceOf(none, "5Fother", "acme/mystery-9b"), { flopPerGn: 20000000000n, gnPerToken: 30n });
+    assert.equal(priceOf(none, "5Fother", "qwen/qwen3-4b").flopPerGn, 20000000000n);
+  }
+  // The table of a single question: a 4B channel of a slow rate has room for all of it, a 32B one for less than the 14B figure gave it.
+  const s = { inputTokens: 16000, maxTokens: 1024 };
+  const slow = { block: 1n, cap: 76139n, reserved: 0n, rate: 2238n, free: 76139n, fits: true };
+  const byRate = (gn) => Math.floor((2238 * 240 * 10) / (gn * 13)) - 1024;
+  assert.equal(inputTokensFor({ address: "5Fother", model: "qwen/qwen3-14b", capacity: slow }, s, undefined), byRate(30));
+  assert.equal(inputTokensFor({ address: "5Fother", model: "qwen/qwen3-4b", capacity: slow }, s, undefined), 16000);
+  assert.equal(inputTokensFor({ address: "5Fother", model: "qwen/qwen3-32b-fp8", capacity: slow }, s, undefined), byRate(66));
+  assert.ok(byRate(66) < byRate(30) && byRate(30) < 16000);
+  // And the payment of a single question covers twice its worst turn at the model's price.
+  const w = world();
+  const one = { address: new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri("//KfaPricedByModel").address, endpoint: "https://priced-01.example.org" };
+  w.capacities.set(one.address, { block: w.chain.block, cap: 90000n, reserved: 0n, rate: 20000n, free: 90000n, fits: true });
+  w.flopscan.set(one.address, () => {
+    const r = w.flopscan.get(GOOD.address)();
+    for (const x of r.work.recentSessions) x.escrow = "1000"; // nobody paid it much: the worst turn decides
+    return r;
+  });
+  Object.assign(deps, w.deps);
+  const p = { turns: 1, perSession: 1n, maxPerSession: parseFlop("5"), remaining: parseFlop("5"), available: parseFlop("5"), maxTokens: 1024, promptTokens: 16600, promptChars: 100, catalog: new Map() };
+  const worst = (gn) => 2n * (BigInt(w.api.consts.computeChannel.basePerTurn) + 17624n * BigInt(gn) * 20000000000n);
+  for (const [model, gn] of [["qwen/qwen3-4b", 9], ["qwen/qwen3-14b", 30], ["qwen/qwen3-32b-fp8", 66]]) {
+    w.proofs.set(one.endpoint, () => ({ account: one.address, model }));
+    const found = await evaluateMiners(w.api, [one], p);
+    assert.equal(found.ok.length, 1, JSON.stringify(found.skipped.map((c) => c.reason)));
+    assert.equal(found.ok[0].escrow, worst(gn), model);
+  }
+});
+
+// ---------- 0.1.29: a spend the SDK stopped watching, and transactions that live 32 blocks ----------
+// 27 December: blocks of 2.0-2.2 s, and the chain took every transaction in the last block or two of its era. The
+// SDK's 64-block open then lands after its own 120 s watch has ended: every open "unconfirmed", every channel opened
+// a few seconds later and left to its timeout.
+
+test("--turns: an open the SDK stopped watching is looked for until its era ends: found in a finalized block, the session goes on and is paid", async () => {
+  const w = longWorld({ lateOpen: () => ({ landsAfter: 62 }) });
+  const start = w.chain.balance;
+  const { code, out } = await run(w, longArgs());
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal işlemi 120 sn içinde kesinleşmedi \(ağ yoğun\)\. Vazgeçilmedi: işlemin ömrü bitene kadar zincire bakılıyor \(en çok ~\d+ sn\)…/);
+  assert.match(out, /İşlem kesinleşti; oturum devam ediyor\./);
+  assert.ok(out.indexOf("Vazgeçilmedi") < out.indexOf("İşlem kesinleşti") && out.indexOf("İşlem kesinleşti") < out.indexOf("Tamam ✓"), out);
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+  assert.doesNotMatch(out, /doğrulanamadı|onayı geç geldiği|Kanal zincirde görünmüyor|Kesinleşti: açma|Kanal açılamadı/);
+  assert.match(out, /Özet: 1 oturum tamam, 0 olmadı\. Harcanan: 0\.\d{4} FLOP\. Ağ ücretleri: ~0\.0084 FLOP\./);
+  // Broadcast once; it got into its era's 62nd block, after the SDK's watch (50 blocks of this world) had ended.
+  assert.equal(w.longState.sent.length, 1);
+  const [sent] = w.longState.sent;
+  assert.equal(sent.landsAt - sent.eraBirth, 62n);
+  assert.equal(sent.sentAt, sent.eraBirth);
+  // The era's finalized blocks were read from its first one on, each once, and no further than the one it was in.
+  const scans = w.longState.scans;
+  assert.ok(scans.length >= 2, "it was not there at the first look");
+  assert.equal(scans[0].from, sent.eraBirth + 1n);
+  assert.ok(scans[0].to >= sent.eraBirth + 50n && scans[0].to < sent.landsAt);
+  for (let i = 1; i < scans.length; i++) assert.equal(scans[i].from, scans[i - 1].to + 1n, "no block twice, none left out");
+  assert.ok(scans.at(-1).to >= sent.landsAt && scans.at(-1).to <= sent.eraBirth + 64n);
+  // The SDK's journal: the spend as prepare() gave it, now succeeded. Ours: a paid channel.
+  const entry = w.longState.journal.entries.find((e) => e.txHash === sent.txHash);
+  assert.equal(entry.status, "succeeded");
+  assert.equal(entry.eraPeriod, "64", "the SDK's own era: this stand-in signed nothing through the tool's api");
+  assert.equal(signedEraOf(sent.txHash), null);
+  const saved = journalOf().channels.find((c) => c.kind === "long");
+  assert.equal(saved.status, "settled");
+  assert.equal(start - w.chain.balance, BigInt(saved.escrow) + OPEN_FEE);
+  assert.equal(w.longState.closed.turns, 4, "the short first turn and the three asked for");
+});
+
+test("--turns: an open that is in no block when its era ends is known to be lost right then, from the open's own era; the next miner gets the session", async () => {
+  let opens = 0;
+  let chain = null;
+  const w = longWorld({
+    lateOpen: () => (opens++ === 0 ? { landsAfter: null } : null),
+    // The SDK's own reconcile: dead once the finalized head has passed the era.
+    txOutcome: (entry) => (chain.block >= BigInt(entry.eraBirth) + BigInt(entry.eraPeriod) ? "dead" : "unknown"),
+  });
+  chain = w.chain;
+  w.capacities.set(PRICEY.address, ROOM(w));
+  const start = w.chain.balance;
+  const { code, out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal işlemi 120 sn içinde kesinleşmedi \(ağ yoğun\)\. Vazgeçilmedi: işlemin ömrü bitene kadar zincire bakılıyor \(en çok ~\d+ sn\)…/);
+  assert.doesNotMatch(out, /İşlem kesinleşti; oturum devam ediyor/);
+  assert.match(out, /Kanal açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında doğrulanamadı \(Transaction outcome unconfirmed \(Timeout, 0x/);
+  assert.match(out, /Kesinleşti: açma işlemi bloğa giremedi \(ağ çok sıkışık\), kanal açılmadı\. Hiçbir şey ödenmedi; sıradaki miner deneniyor\./);
+  // The era was over when the look for the transaction ended: it is not waited for a second time.
+  assert.doesNotMatch(out, /Açma işleminin süresi dolana kadar bekleniyor/);
+  assert.ok(out.indexOf("Kesinleşti") < out.indexOf("Tamam ✓"), "then the next miner");
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+  assert.doesNotMatch(out, /Kanal açıldıysa|Kanal kayıtta|ücreti ödendi|cüzdana ~|Tamamlanmayan|olmadı;/);
+  assert.match(out, /Özet: 1 oturum tamam, 0 olmadı\. Harcanan: 0\.\d{4} FLOP\. Ağ ücretleri: ~0\.0084 FLOP\./);
+  const [sent] = w.longState.sent;
+  assert.equal(w.longState.sent.length, 1, "the second open went the plain way");
+  const scans = w.longState.scans;
+  assert.equal(scans[0].from, sent.eraBirth + 1n);
+  for (let i = 1; i < scans.length; i++) assert.equal(scans[i].from, scans[i - 1].to + 1n);
+  assert.equal(scans.at(-1).to, sent.eraBirth + 64n, "read through the era's last block, and no further");
+  // The SDK's journal settled the spend as dead, so the next open was let through; nothing but that open was paid.
+  assert.equal(w.longState.journal.entries.find((e) => e.txHash === sent.txHash).status, "dead");
+  const journal = journalOf().channels;
+  const paid = BigInt(journal.find((c) => c.status === "settled").escrow);
+  assert.equal(start - w.chain.balance, paid + OPEN_FEE);
+  const lost = journal.find((c) => c.status === "failed");
+  assert.match(lost.note, /never got into a block by the end of its era/);
+  assert.notEqual(lost.seenOnChain, true);
+  // The next miner's first turn came right after the era's 64 blocks: the 16 blocks of slack that a guessed era needs
+  // were not waited for.
+  const waited = w.longState.turns[0].block - sent.eraBirth;
+  assert.ok(waited >= 64n && waited < 80n, `${waited}`);
+});
+
+test("--turns: an open found in a finalized block with a failed call is a failed open: its fee is paid, nothing is locked, the next miner gets the session", async () => {
+  let opens = 0;
+  const w = longWorld({ lateOpen: () => (opens++ === 0 ? { landsAfter: 30, failed: true } : null) });
+  w.capacities.set(PRICEY.address, ROOM(w));
+  const start = w.chain.balance;
+  const { code, out } = await run(w, longArgs("--max-per-session", "1"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Kanal açılamadı \(the call failed in a finalized block\); ödeme yapılmadı ama açma işleminin ücreti ödendi\. Sıradaki miner deneniyor\./);
+  assert.doesNotMatch(out, /Vazgeçilmedi|İşlem kesinleşti|doğrulanamadı|Kesinleşti: açma/, "it was there at the first look: nothing to wait for");
+  assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
+  assert.match(out, /Özet: 1 oturum tamam, 0 olmadı\. Harcanan: 0\.\d{4} FLOP\. Ağ ücretleri: ~0\.0168 FLOP\./, "two opens' fees");
+  const [sent] = w.longState.sent;
+  assert.equal(w.longState.journal.entries.find((e) => e.txHash === sent.txHash).status, "failed");
+  assert.equal(w.longState.scans.length, 1);
+  const paid = BigInt(journalOf().channels.find((c) => c.status === "settled").escrow);
+  assert.equal(start - w.chain.balance, paid + 2n * OPEN_FEE);
+});
+
+test("tippedApi: an open's 64-block era is cut to the run's lifetime at its own birth block, unless the node's best block is a quarter of that past it or the chain cannot say", async () => {
+  const text = (value) => ({ toString: () => String(value) });
+  let n = 0;
+  /** Signs an open the way the SDK does, on a chain whose finalized head is `birth` and best block `best`. */
+  const signed = async ({ birth = 1000, best = 1001, period = 64, phase = birth % period, blocks, blockHash = "0xhead", down = false, tip = parseFlop("0.1") } = {}) => {
+    const hash = `0x${(++n).toString(16).padStart(64, "0")}`;
+    const asked = [];
+    const api = {
+      rpc: { chain: { getHeader: async (at) => {
+        asked.push(at);
+        if (down) throw new Error("node did not answer");
+        return { number: text(at === undefined ? best : birth) };
+      } } },
+      registry: { createType: (type, value) => ({ type, ...value }) },
+      tx: { computeChannel: { openChannel: () => ({ hash: { toHex: () => hash }, async signAsync(account, options) { this.signedWith = options; return this; } }) } },
+    };
+    const era = { isMortalEra: true, asMortalEra: { period: text(period), phase: text(phase) } };
+    const tx = (blocks === undefined ? tippedApi(api, tip) : tippedApi(api, tip, undefined, blocks)).tx.computeChannel.openChannel("miner");
+    await tx.signAsync("pair", { nonce: "7", ...(blockHash === null ? {} : { blockHash }), era });
+    return { with: tx.signedWith, era, noted: signedEraOf(hash), asked };
+  };
+  // Cut: the same birth block, 32 blocks, everything else as the SDK gave it, and the tip.
+  const cut = await signed();
+  assert.deepEqual(cut.with, { nonce: "7", blockHash: "0xhead", era: { type: "ExtrinsicEra", current: 1000, period: 32 }, tip: parseFlop("0.1") });
+  assert.equal(cut.noted, 32);
+  assert.deepEqual(cut.asked.sort(), ["0xhead", undefined].sort(), "the block the era was born at, and the best block");
+  // Without a tip too.
+  const tipless = await signed({ tip: 0n });
+  assert.deepEqual(tipless.with, { nonce: "7", blockHash: "0xhead", era: { type: "ExtrinsicEra", current: 1000, period: 32 } });
+  // The best block may be up to 7 past the birth; at 8 a quarter of the 32 blocks is gone, and the SDK's era stays.
+  assert.equal((await signed({ best: 1007 })).noted, 32);
+  for (const left of [await signed({ best: 1008 }), await signed({ best: 1030 }), await signed({ best: 999 }), await signed({ down: true }),
+    await signed({ phase: 41 }), await signed({ period: 32 }), await signed({ period: 16 }), await signed({ period: 48, phase: 1000 % 48 }), await signed({ blockHash: null, best: 1000 }), await signed({ blocks: 64 })]) {
+    assert.ok(left.with.era === left.era, "the SDK's own era, untouched");
+    assert.equal(left.with.tip, parseFlop("0.1"));
+    assert.equal(left.noted, null);
+  }
+  // A run that asked for 16: a quarter is 4 blocks.
+  assert.deepEqual((await signed({ blocks: 16, best: 1003 })).with.era, { type: "ExtrinsicEra", current: 1000, period: 16 });
+  assert.equal((await signed({ blocks: 16, best: 1003 })).noted, 16);
+  assert.equal((await signed({ blocks: 16, best: 1004 })).noted, null);
+  // Turned off: the chain is not even asked.
+  const off = await signed({ blocks: 0 });
+  assert.ok(off.with.era === off.era);
+  assert.deepEqual(off.asked, []);
+});
+
+test("KFA_TX_ERA: a run signs for 32 blocks unless it says 0 (the SDK's and the library's own lifetimes), 16 or 64", async () => {
+  const sentWith = async (value) => {
+    if (value === undefined) delete process.env.KFA_TX_ERA;
+    else process.env.KFA_TX_ERA = value;
+    freshHome();
+    const single = tippingWorld(world);
+    const direct = single.deps.sdk.runDirectSession;
+    let seen = null;
+    single.deps.sdk = { ...single.deps.sdk, runDirectSession: async (o) => {
+      const tx = o.api.tx.computeChannel.forceOpen(o.miner);
+      await tx.signAndSend(o.signer, () => {});
+      seen = tx.sentWith;
+      return direct(o);
+    } };
+    const s = await run(single, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--ignore-fees"]);
+    assert.equal(s.code, 0, s.out);
+    return seen;
+  };
+  const tip = parseFlop("0.1");
+  try {
+    assert.deepEqual(await sentWith(undefined), { era: 32, tip });
+    assert.deepEqual(await sentWith("0"), { tip });
+    assert.deepEqual(await sentWith("16"), { era: 16, tip });
+    assert.deepEqual(await sentWith("64"), { era: 64, tip });
+    assert.deepEqual(await sentWith("five"), { era: 32, tip });
+    // And the next run without it is back at 32: the setting is read by every run.
+    assert.deepEqual(await sentWith(undefined), { era: 32, tip });
+  } finally {
+    delete process.env.KFA_TX_ERA;
+  }
+});
+
+// Keep this test the last one of the file: the block time it lets the tool measure stays for the whole process.
+test("--long-window: on a chain with fast blocks the window stops at 7200 blocks, before the three hours do", async () => {
+  const w = longWorld();
+  w.chain.balance = parseFlop("50");
+  w.api.consts.computeChannel.maxUnconsentedSessionBlocks = 14336;
+  w.capacities.set(GOOD.address, { block: w.chain.block, cap: 30000n, reserved: 0n, rate: 4000n, free: 30000n, fits: true });
+  // 600 blocks in 720 seconds: 1.2 s a block, so three hours would hold 9000 blocks.
+  const at = w.api.at;
+  const now = 1798300000000;
+  w.api.at = async (hash) => {
+    const view = await at(hash);
+    return { ...view, query: { ...view.query, timestamp: { now: async () => (hash === "0xhead" ? now : now - 720000) } } };
+  };
+  const { code, out } = await run(w, longArgs("--turns", "40", "--max-per-session", "20", "--budget", "20", "--long-window"));
+  assert.equal(code, 0, out);
+  assert.match(out, /Uzun pencere açık: bir oturumun kanalı en çok 7200 blok \(~2\.4 saat\) açık kalabilir\./);
+  const said = /çok turlu: (\d+) tur planlandı · pencere (\d+) blok/.exec(out);
+  assert.ok(said, out);
+  const window = Number(said[2]);
+  assert.ok(window > 6171 && window <= 7200 && w.longState.cfg.windowSeconds === window, `${window}`);
 });

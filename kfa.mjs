@@ -20,10 +20,11 @@ import {
   summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, claimFetch, receiptAnswerCount, deadReceiptMinutes, newerVersion, multiplierText,
   LONG_BRIEF, LONG_FIRST_BRIEF, LONG_NO_ANSWER, planLongSession, attentionPerMillion, turnGnEstimate, turnMessages, historyText, identityFromWire, valueTier, longSessionOutlook, servedAgents, spreadLeaders, endsLikeOurs, turnedAway, typicalGn, expectedGn,
+  minerAddressesIn, busyDirectoryRow, modelGnPerToken,
 } from "./lib.mjs";
 import { taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "./tasks.mjs";
 
-export const VERSION = "0.1.28";
+export const VERSION = "0.1.29";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 // Community WebSocket endpoints, tried in this order only when the official one does not connect and no --rpc was
 // given (the official one dropped about a third of its connections from 20 December). The SDK refuses any chain but
@@ -37,6 +38,8 @@ const GITHUB_MAX_PAGES = 12; // 100 comments each; 8 on 22 December
 const DIRECTORY = "https://hayesfloptribe.com"; // the community's miner endpoint directory (flop-labs/network #2919)
 const DIRECTORY_PAGE = 500;
 const DIRECTORY_MAX = 3000;
+const DIRECTORY_FULL_TIMEOUT_MS = 45000; // the directory's full list: 6.5 MB on 26 December
+const DIRECTORY_FULL_BYTES = 32 * 1024 * 1024;
 const LARGE_MODEL = /(?:14|27|30|32)b/i; // the models whose turns are worth a multi-turn session
 const CAPACITY_RETRY_MS = 60e3;
 const CHAIN_READS = 8; // miners whose capacity is read at the same time
@@ -106,28 +109,97 @@ function tipOption(opts, t) {
   }
 }
 
+// A transaction's lifetime, in blocks. Under load this chain takes a transaction in the last block or two of its era,
+// whatever its tip: on 26 and 27 December 64-block eras got in at 62-63 blocks, 32 at 31, 16 at 14-15, 512 at 510,
+// without exception. The SDK signs a multi-turn open for 64 blocks and watches it for 120 seconds; @polkadot/api gives
+// every other call 512 here (five minutes at the runtime's block time of 1 s). With blocks of 2 s that is over two
+// minutes for the open, so the watch ended before it landed every time, and seventeen for a single-question open or a
+// refund. 32 blocks is about a minute, and the SDK's own short era (LOCAL_DELEGATE_ERA_PERIOD). KFA_TX_ERA=0 leaves
+// the lifetimes as the SDK and the library set them; 16 and 64 are taken too.
+export const TX_ERA_BLOCKS = 32;
+let txEraBlocks = TX_ERA_BLOCKS;
+/** KFA_TX_ERA as a number of blocks: 0, 16, 32 or 64; anything else is the tool's own. */
+export function txEraSetting(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return ["0", "16", "32", "64"].includes(text) ? Number(text) : TX_ERA_BLOCKS;
+}
+// The lifetimes the tool put on what the SDK signed, by transaction hash: what a spend's journal entry and the wait
+// for it go by.
+const signedEras = new Map();
+const SIGNED_ERAS_KEPT = 64;
+function noteSignedEra(hash, blocks) {
+  if (typeof hash !== "string") return;
+  signedEras.set(hash, blocks);
+  while (signedEras.size > SIGNED_ERAS_KEPT) signedEras.delete(signedEras.keys().next().value);
+}
+/** The lifetime in blocks the tool signed transaction `hash` for; null when it left the SDK's. */
+export const signedEraOf = (hash) => signedEras.get(hash) ?? null;
+
+/**
+ * The era to sign with in place of the SDK's (`options.era`: mortal, born at the block `options.blockHash` names): the
+ * same birth block, `blocks` long. Null leaves the SDK's: it is no longer than that, it is not born where the options
+ * say, the node's best block is already a quarter of the short era past its birth (finality lags, and a short era
+ * would be half spent before the transaction is out), or the chain could not be asked.
+ */
+async function shorterEra(api, options, blocks) {
+  try {
+    const era = options?.era;
+    if (!(blocks > 0) || era === null || typeof era !== "object" || era.isMortalEra !== true) return null;
+    if (options.blockHash === undefined || options.blockHash === null) return null;
+    const period = Number(era.asMortalEra.period.toString());
+    const phase = Number(era.asMortalEra.phase.toString());
+    if (!Number.isSafeInteger(period) || !Number.isSafeInteger(phase) || period <= blocks || period % blocks !== 0) return null;
+    const [born, best] = await Promise.all([api.rpc.chain.getHeader(options.blockHash), api.rpc.chain.getHeader()]);
+    const birth = Number(born.number.toString());
+    const head = Number(best.number.toString());
+    if (!Number.isSafeInteger(birth) || !Number.isSafeInteger(head) || birth % period !== phase) return null;
+    if (head < birth || head - birth >= blocks / 4) return null;
+    return api.registry.createType("ExtrinsicEra", { current: birth, period: blocks });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The api the SDK builds this wallet's channel transactions from, with a tip on each of them (the run's tip on an open,
- * unless `tip` says otherwise: an amount, or a function asked each time); without a tip, the api itself. The SDK signs a channel open with tx.signAsync(signer, { nonce, blockHash, era }) and sends the other
- * calls with tx.signAndSend(signer, callback): the tip goes into those options, and nothing else is touched. The
- * transaction itself is not wrapped (its hash is read from private state), it gets two methods of its own.
+ * unless `tip` says otherwise: an amount, or a function asked each time) and a short lifetime (`era` blocks, the run's
+ * unless given; 0 leaves it alone); with neither, the api itself. The SDK signs a channel open with
+ * tx.signAsync(signer, { nonce, blockHash, era }) and sends the other calls with tx.signAndSend(signer, callback): the
+ * tip and the lifetime go into those options, and nothing else is touched. An open keeps the block its era was born
+ * at (see shorterEra); the other calls get theirs from the library, as before. The transaction itself is not wrapped
+ * (its hash is read from private state), it gets two methods of its own.
  * FLOP's SDK (0.18.0) insists on a tipless open only in two modes the tool does not use: a browser's local delegate
  * (prepareMortal, 32-block era) and wallet fee evidence (createJournalChainReader with walletEvidence).
  */
-export function tippedApi(api, tip = () => txTipRaw, pallets = ["computeChannel"]) {
-  if (typeof tip !== "function" && (typeof tip !== "bigint" || tip <= 0n)) return api;
-  const now = typeof tip === "function" ? tip : () => tip;
+export function tippedApi(api, tip = () => txTipRaw, pallets = ["computeChannel"], era = () => txEraBlocks) {
+  const tips = typeof tip === "function" || (typeof tip === "bigint" && tip > 0n);
+  const eraNow = typeof era === "function" ? era : () => era;
+  const lifetime = () => {
+    const blocks = Number(eraNow());
+    return Number.isSafeInteger(blocks) && blocks > 0 ? blocks : 0;
+  };
+  if (tips === false && lifetime() === 0) return api;
+  const now = typeof tip === "function" ? tip : () => (tips ? tip : 0n);
   const withTip = (tx) => {
     if (tx === null || typeof tx !== "object" || typeof tx.signAsync !== "function") return tx;
     const tipRaw = now(); // read when the transaction is built: a run may raise its tip between two opens
-    if (typeof tipRaw !== "bigint" || tipRaw <= 0n) return tx;
+    const tipped = typeof tipRaw === "bigint" && tipRaw > 0n ? { tip: tipRaw } : {};
+    const blocks = lifetime();
+    if (tipped.tip === undefined && blocks === 0) return tx;
     const signAsync = tx.signAsync.bind(tx);
-    tx.signAsync = (account, options) => signAsync(account, { ...(options ?? {}), tip: tipRaw });
+    tx.signAsync = async (account, options) => {
+      const short = blocks > 0 ? await shorterEra(api, options, blocks) : null;
+      const signed = await signAsync(account, { ...(options ?? {}), ...(short === null ? {} : { era: short }), ...tipped });
+      if (short !== null) noteSignedEra(tx.hash?.toHex?.(), blocks);
+      return signed;
+    };
     if (typeof tx.signAndSend === "function") {
       const signAndSend = tx.signAndSend.bind(tx);
+      // A lifetime the caller chose stands.
+      const lived = (options) => (blocks > 0 && options?.era === undefined ? { era: blocks } : {});
       tx.signAndSend = (account, first, second) => (typeof first === "function" || first === undefined || first === null
-        ? signAndSend(account, { tip: tipRaw }, first ?? undefined)
-        : signAndSend(account, { ...first, tip: tipRaw }, second));
+        ? signAndSend(account, { ...lived(null), ...tipped }, first ?? undefined)
+        : signAndSend(account, { ...first, ...lived(first), ...tipped }, second));
     }
     return tx;
   };
@@ -214,6 +286,13 @@ const MAX_PARALLEL = 5; // multi-turn sessions side by side (--parallel), each o
 const LONG_TURN_TIMEOUT_SECONDS = 300; // one turn's deadline; the SDK starts no turn in a window's last turn timeout
 const LONG_SAFETY_BLOCKS = 40n;
 const LONG_MAX_MINUTES = 180; // the longest session we size (wall time)
+// A multi-turn channel's longest window, in blocks: the network's own bare-open window (3600, as FLOP's launch lanes and
+// standing offers use), or twice that with --long-window, where the runtime lets a bare open have it. On 26 December a
+// 7200-block channel of another agent's got 39 turns (52 million G_n) done at a miner whose price bought our tool 3600
+// blocks at most: the open fee and a miner's minimum buy twice the room.
+const BARE_WINDOW_BLOCKS = 3600n;
+const LONG_WINDOW_BLOCKS = 7200n;
+let bareWindowLimit = BARE_WINDOW_BLOCKS; // this command's (settings().longWindow)
 const LONG_HISTORY_TOKENS = 3500; // room kept in the context for the latest questions and answers
 const LONG_CONTEXT_MARGIN = 1500; // chat template and token-count slack
 const LONG_WARM_UP_TOKENS = 64;
@@ -318,6 +397,15 @@ async function getJson(url, timeoutMs = 15000) {
   const res = await deps.fetch(url, { headers: { accept: "application/json", "user-agent": UA }, signal: AbortSignal.timeout(timeoutMs) });
   if (res.ok === false) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
   return res.json();
+}
+
+/** Like getJson, for a long answer: read up to `limit` bytes, within `timeoutMs` in all; a longer one is an error. */
+async function getJsonLimited(url, timeoutMs, limit) {
+  const res = await deps.fetch(url, { headers: { accept: "application/json", "user-agent": UA }, signal: AbortSignal.timeout(timeoutMs) });
+  if (res.ok === false) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  const text = await readLimited(res, limit);
+  if (text === null) throw new Error(`answer longer than ${limit} bytes`);
+  return JSON.parse(text);
 }
 
 /** Body text up to `limit` bytes, or null when it is larger. */
@@ -614,6 +702,109 @@ export function openJournal(address) {
 
 const pendingEntries = (journal) => journal.data.channels.filter((c) => c.channelId && PENDING.includes(c.status));
 
+// ---------- miners the user never wants picked (their own miner, above all) ----------
+
+const skipFile = () => join(stateDir(), "skip-miners.json");
+
+/** The public key behind a miner address, as hex, or null when it is no address: the checksum is checked here. */
+export function minerKeyOf(address) {
+  try {
+    const key = decodeAddress(String(address));
+    return key.length === 32 ? u8aToHex(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The skip list kept on this computer: [{ address, addedAt }]. A list that is there and cannot be read stops the command:
+ * going on without it would pick the very miners it names.
+ */
+function loadSkipList(t) {
+  const file = skipFile();
+  if (existsSync(file) === false) return [];
+  let miners = null;
+  try {
+    miners = JSON.parse(readFileSync(file, "utf8"))?.miners;
+  } catch {
+    // Said below.
+  }
+  if (Array.isArray(miners) === false || miners.some((m) => typeof m?.address !== "string" || minerKeyOf(m.address) === null)) {
+    throw new Error(t("skipUnreadable", { file }));
+  }
+  return miners.map((m) => ({ address: m.address, addedAt: typeof m.addedAt === "string" ? m.addedAt : null }));
+}
+
+function saveSkipList(miners) {
+  mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+  const file = skipFile();
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ version: 1, miners }, null, 2), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+/** The addresses an option names, each one a real address (shape and checksum); the user's message otherwise. */
+function addressesOption(value, name, t) {
+  const { addresses, bad } = minerAddressesIn(value === true ? "" : value);
+  const wrong = bad ?? addresses.find((a) => minerKeyOf(a) === null) ?? null;
+  if (wrong !== null) throw new Error(t("badMinerAddress", { name, value: wrong === "" ? "-" : wrong }));
+  return addresses;
+}
+
+/** The keys of the miners this run must not pick: the kept list and --skip-miner. */
+function skippedMiners(opts, t) {
+  const keys = new Set(loadSkipList(t).map((m) => minerKeyOf(m.address)));
+  if (opts["skip-miner"] !== undefined) {
+    for (const address of addressesOption(opts["skip-miner"], "--skip-miner", t)) keys.add(minerKeyOf(address));
+  }
+  return keys;
+}
+
+// The miners this command must not pick (skippedMiners), kept for the last look before a channel is bought.
+let neverPick = new Set();
+
+/** False for a miner the user said never to pick. The candidates are sifted long before; this is the last look before one is paid. */
+export function pickable(address, keys = neverPick) {
+  const key = minerKeyOf(address);
+  return key === null || keys.has(key) === false;
+}
+
+/** `skip`: shows the kept list; --add and --remove change it. Returns the exit code. */
+function cmdSkip(opts, t) {
+  if (opts.add !== undefined && opts.remove !== undefined) {
+    log(t("skipOneAtATime"));
+    return 2;
+  }
+  let miners = loadSkipList(t);
+  if (opts.add !== undefined) {
+    for (const address of addressesOption(opts.add, "--add", t)) {
+      const key = minerKeyOf(address);
+      if (miners.some((m) => minerKeyOf(m.address) === key)) log(t("skipAlready", { address }));
+      else {
+        miners.push({ address, addedAt: isoNow() });
+        log(t("skipAdded", { address }));
+      }
+    }
+    saveSkipList(miners);
+  } else if (opts.remove !== undefined) {
+    for (const address of addressesOption(opts.remove, "--remove", t)) {
+      const key = minerKeyOf(address);
+      const left = miners.filter((m) => minerKeyOf(m.address) !== key);
+      log(t(left.length < miners.length ? "skipRemoved" : "skipNotListed", { address }));
+      miners = left;
+    }
+    saveSkipList(miners);
+  }
+  if (miners.length === 0) {
+    log(t("skipEmpty"));
+    return 0;
+  }
+  log(t("skipHeader", { count: miners.length }));
+  for (const m of miners) log(t("skipRow", { address: m.address, date: String(m.addedAt ?? "?").slice(0, 10) }));
+  log(t("skipFile", { file: skipFile() }));
+  return 0;
+}
+
 // ---------- miner discovery and checks ----------
 
 /** A list of miners from `load()`, kept in the state folder for `hours`. */
@@ -652,7 +843,7 @@ const discoverFromGithub = () => cachedMiners("github-miners-all.json", 6, async
  * lists as ready with a large model. Only addresses and endpoints are taken from it. Each miner is then checked like
  * any other: its own signed proof for that address, the chain's capacity and FLOPScan's record.
  */
-const discoverFromDirectory = () => cachedMiners("directory-miners.json", 1, async () => {
+const discoverFromDirectory = () => cachedMiners("directory-miners-v2.json", 1, async () => {
   const miners = [];
   for (let offset = 0; offset < DIRECTORY_MAX; offset += DIRECTORY_PAGE) {
     const page = await getJson(`${DIRECTORY}/api/miner-endpoints?includeAlliance=1&limit=${DIRECTORY_PAGE}&offset=${offset}`, 20000);
@@ -663,10 +854,25 @@ const discoverFromDirectory = () => cachedMiners("directory-miners.json", 1, asy
     }
     if (rows.length < DIRECTORY_PAGE) break;
   }
-  return miners;
+  // The endpoint list leaves out most miners that have no free place by the directory's count, and those are the busier
+  // and the more reliable ones (see busyDirectoryRow). They are in the directory's full list. One more source, not a
+  // needed one: without it the ready ones above are what earlier versions looked at.
+  try {
+    const full = await getJsonLimited(`${DIRECTORY}/api/miners?all=1`, DIRECTORY_FULL_TIMEOUT_MS, DIRECTORY_FULL_BYTES);
+    const rows = Array.isArray(full?.data) ? full.data : Array.isArray(full?.miners) ? full.miners : [];
+    for (const row of rows) {
+      if (busyDirectoryRow(row, LARGE_MODEL)) miners.push(...extractMinerPairs(`${row.miner} ${row.endpoint}`));
+    }
+  } catch {
+    // Too slow, too large or not there: the ready ones stand.
+  }
+  // A miner the two lists both name (ready in one, busy a moment later in the other) is one miner: the first one stands.
+  const byAddress = new Map();
+  for (const m of miners) if (byAddress.has(m.address) === false) byAddress.set(m.address, m);
+  return [...byAddress.values()];
 });
 
-async function loadCandidates(opts, t, long = false) {
+async function loadCandidates(opts, t, long = false, skip = new Set()) {
   const bundled = JSON.parse(readFileSync(join(HERE, "miners.json"), "utf8")).miners;
   let discovered = [];
   if (opts["no-github"] !== true) {
@@ -691,13 +897,22 @@ async function loadCandidates(opts, t, long = false) {
   for (const m of [...bundled, ...discovered]) {
     if (byAddress.has(m.address) === false) byAddress.set(m.address, { address: m.address, endpoint: m.endpoint.replace(/\/+$/, "") });
   }
-  return [...byAddress.values()];
+  const all = [...byAddress.values()];
+  if (skip.size === 0) return all;
+  // The user's own miner, say: taken out here, so it is neither asked who it is nor ranked nor paid.
+  const kept = all.filter((c) => skip.has(minerKeyOf(c.address)) === false);
+  log(t("skipActive", { count: skip.size, hit: all.length - kept.length }));
+  return kept;
 }
 
-/** Per-miner prices from the gateway catalog; missing entries use the testnet default. */
+/**
+ * Per-miner prices from the gateway catalog, and per model what most of its miners there charge (`models`); a miner the
+ * catalog does not name is priced by its model (priceOf).
+ */
 async function loadCatalog() {
   const byMiner = new Map();
   byMiner.contexts = new Map(); // model -> the context length its serving profile pins
+  byMiner.models = new Map(); // model (lower case) -> the price most of its sources give
   let catalog;
   try {
     catalog = await getJson(`${GATEWAY}/v1/models`, 30000);
@@ -707,16 +922,37 @@ async function loadCatalog() {
   for (const model of catalog?.data ?? []) {
     const context = Number(model?.["x-flop"]?.serving_profile?.max_model_len ?? model?.context_length);
     if (Number.isSafeInteger(context) && context > 0) byMiner.contexts.set(model.id, context);
+    const seen = new Map(); // "flopPerGn|gnPerToken" -> { price, count }
     for (const p of model?.["x-flop"]?.price_sources ?? []) {
       try {
         const gnPerToken = maxBig(BigInt(p.gn_per_completion_token ?? 30), BigInt(p.gn_per_prompt_token ?? 30));
-        byMiner.set(`${p.miner_address}|${model.id}`, { flopPerGn: parseFlop(p.flop_per_gn), gnPerToken });
+        const price = { flopPerGn: parseFlop(p.flop_per_gn), gnPerToken };
+        byMiner.set(`${p.miner_address}|${model.id}`, price);
+        const key = `${price.flopPerGn}|${price.gnPerToken}`;
+        seen.set(key, { price, count: (seen.get(key)?.count ?? 0) + 1 });
       } catch {
         // This source keeps the default price.
       }
     }
+    // What most of the model's miners charge; among equals the higher figure (the longer window).
+    const most = [...seen.values()].sort((a, b) => b.count - a.count || (a.price.gnPerToken < b.price.gnPerToken ? 1 : a.price.gnPerToken > b.price.gnPerToken ? -1 : 0))[0];
+    if (most !== undefined && typeof model?.id === "string") byMiner.models.set(model.id.toLowerCase(), most.price);
   }
   return byMiner;
+}
+
+/**
+ * What a turn at this miner is metered at: its own entry in the gateway catalog; else what the catalog's other miners
+ * of the same model charge; else the network's figure for the model by its name; else the default (the 14B figure).
+ * The G_n per token belongs to the model, not to the miner: a 4B miner the catalog does not name is still a 4B one.
+ */
+export function priceOf(catalog, address, model) {
+  const own = catalog?.get?.(`${address}|${model}`);
+  if (own !== undefined) return own;
+  const shared = catalog?.models?.get(String(model).toLowerCase());
+  if (shared !== undefined) return shared;
+  const known = modelGnPerToken(model);
+  return known === null ? DEFAULT_PRICE : { flopPerGn: DEFAULT_PRICE.flopPerGn, gnPerToken: known };
 }
 
 const flopscanCacheFile = () => join(stateDir(), "flopscan-cache.json");
@@ -933,9 +1169,8 @@ function chainConstants(api) {
     tariff: big(cc.unconsentedReservationTariff, 0n),
     basePerTurn: big(cc.basePerTurn, 0n),
     blockMs,
-    // Multi-turn sessions keep to the network's own bare-open window (3600 blocks, as FLOP's launch lanes and standing
-    // offers use), under the runtime's limit.
-    maxBareBlocks: minBig(3600n, big(cc.maxUnconsentedSessionBlocks, 3600n)),
+    // Multi-turn sessions keep to this command's window limit (see BARE_WINDOW_BLOCKS), under the runtime's own.
+    maxBareBlocks: minBig(bareWindowLimit, big(cc.maxUnconsentedSessionBlocks, BARE_WINDOW_BLOCKS)),
     turnBlocks: (BigInt(LONG_TURN_TIMEOUT_SECONDS) * 1000n + blockMs - 1n) / blockMs,
   };
 }
@@ -1024,7 +1259,7 @@ export async function evaluateMiners(api, candidates, p) {
       sizeLongSession(c, p, consts, minimums[c.address] ?? c.flopscan?.minPaidEscrow ?? 0n);
       continue;
     }
-    const price = p.catalog.get(`${c.address}|${c.model}`) ?? DEFAULT_PRICE;
+    const price = priceOf(p.catalog, c.address, c.model);
     const worstTurn = consts.basePerTurn + (promptTokens + BigInt(p.maxTokens)) * price.gnPerToken * price.flopPerGn;
     const minEscrow = minimums[c.address] ?? c.flopscan?.minPaidEscrow ?? 0n;
     const sized = sizeEscrow({
@@ -1111,7 +1346,7 @@ function sizeLongSession(c, p, consts, minEscrow) {
     c.escrowReason = "no_rate";
     return;
   }
-  const price = p.catalog.get(`${c.address}|${c.model}`) ?? DEFAULT_PRICE;
+  const price = priceOf(p.catalog, c.address, c.model);
   const context = p.catalog?.contexts?.get(c.model) ?? KNOWN_CONTEXTS[String(c.model).toLowerCase()] ?? 16384;
   const table = longTableTokens(context, p.maxTokens, p.inputTokensSet ? p.inputTokens : null);
   const attention = attentionPerMillion(c.model, price.gnPerToken);
@@ -1895,6 +2130,12 @@ async function claimGrant(pair, journal, t, retryMinutes = 0, balanceProbe = nul
 
 // ---------- commands ----------
 
+/** What the rest of a command reads from here: its window limit and the miners it must not pick. */
+function useSettings(s) {
+  bareWindowLimit = s.longWindow ? LONG_WINDOW_BLOCKS : BARE_WINDOW_BLOCKS;
+  neverPick = s.skip;
+}
+
 function settings(opts, t) {
   const amount = (name, fallback) => {
     try {
@@ -1928,6 +2169,8 @@ function settings(opts, t) {
     inputTokensSet: opts["input-tokens"] !== undefined,
     turns,
     parallel: parallelOption(opts, turns, t),
+    longWindow: longWindowOption(opts, turns, t),
+    skip: skippedMiners(opts, t),
     pauseSeconds: whole("pause", 10),
     model: typeof opts.model === "string" ? opts.model : undefined,
     allowUnproven: opts["allow-unproven"] === true,
@@ -1955,6 +2198,25 @@ function parallelOption(opts, turns, t) {
   if (Number.isSafeInteger(n) === false || n < 1 || n > MAX_PARALLEL) throw new Error(t("badParallel", { max: MAX_PARALLEL, value: text }));
   if (n > 1 && turns < 2) throw new Error(t("parallelNeedsTurns"));
   return n;
+}
+
+/** --long-window: a switch for multi-turn sessions (see BARE_WINDOW_BLOCKS). A value after it is a mistake, said as one. */
+function longWindowOption(opts, turns, t) {
+  const value = opts["long-window"];
+  if (value === undefined) return false;
+  if (value !== true) throw new Error(t("badLongWindow", { value: String(value) }));
+  if (turns < 2) throw new Error(t("longWindowNeedsTurns"));
+  return true;
+}
+
+/** The longest window a multi-turn session of this command can get, in blocks: its window limit, and never more blocks than LONG_MAX_MINUTES hold (as planLongSession counts them). */
+function longestBlocks(api, blockSecondsNow) {
+  return minBig(chainConstants(api).maxBareBlocks, BigInt(Math.floor((LONG_MAX_MINUTES * 60) / blockSecondsNow)));
+}
+
+/** The longest a multi-turn session of this command can take, in hours (see longestBlocks). */
+function longestHours(api, blockSecondsNow) {
+  return (Number(longestBlocks(api, blockSecondsNow)) * blockSecondsNow) / 3600;
 }
 
 /** A multi-turn session's table: the context, less a full reply, the latest questions and answers, and slack. */
@@ -1989,7 +2251,7 @@ export function inputTokensFor(chosen, s, catalog) {
   if (s.inputTokens <= 0) return 0;
   const context = catalog?.contexts?.get(chosen.model) ?? KNOWN_CONTEXTS[String(chosen.model).toLowerCase()] ?? 16384;
   const byContext = context - s.maxTokens - 1500;
-  const price = catalog?.get?.(`${chosen.address}|${chosen.model}`) ?? DEFAULT_PRICE;
+  const price = priceOf(catalog, chosen.address, chosen.model);
   const rate = chosen.capacity?.rate ?? 0n;
   const byRate = rate > 0n ? Number((rate * SETTLE_BLOCKS * 10n) / (price.gnPerToken * 13n)) - s.maxTokens : s.inputTokens;
   const n = Math.min(s.inputTokens, byContext, byRate);
@@ -2021,11 +2283,12 @@ function actionText(t, plan) {
 
 async function cmdMiners(opts, t) {
   const s = settings(opts, t);
+  useSettings(s);
   log(t("connecting", { rpc: opts.rpc }));
   const api = await connectReadOnly(opts, t);
   try {
     const long = s.turns >= 2;
-    const candidates = await loadCandidates(opts, t, long);
+    const candidates = await loadCandidates(opts, t, long, s.skip);
     log(t(long ? "loadingMinersLong" : "loadingMiners", { count: candidates.length }));
     const ranking = await evaluateMiners(api, candidates, {
       ...s, remaining: s.maxPerSession, available: s.maxPerSession, promptChars: 80, catalog: await loadCatalog(),
@@ -2430,6 +2693,10 @@ export function minerFetch(auth) {
         failure = error;
       }
       if (failure === null && isAway(res.status, init) === false && isLate(res.status) === false) return res;
+      // "Still stopping the turn, send the close again" is the worker's 503 to a close. From 0.19.0 the SDK does that
+      // itself, every five seconds for up to ten minutes, and looks at the channel in between; waited out here as well,
+      // each of its tries would take 45 seconds more.
+      if (failure === null && what === "close" && res.status === 503) return res;
       if (init.signal?.aborted || deps.now() + pause >= stopAt) {
         if (failure !== null) throw failure;
         return res;
@@ -2540,6 +2807,155 @@ async function openFate(spendJournal, channelId) {
   } catch {
     return null;
   }
+}
+
+// How often the chain is asked about a spend the SDK stopped watching.
+const LATE_SPEND_STEP_MS = 4000;
+
+/**
+ * The status in the SDK's "outcome unconfirmed" error ("Timeout", "Dropped", "SubmissionError", ...), looked for in
+ * the error and its causes; null for any other error.
+ */
+function unconfirmedStatus(error) {
+  for (let e = error, depth = 0; e !== undefined && e !== null && depth < 5; e = e.cause, depth++) {
+    if (e?.code === "TRANSACTION_UNCONFIRMED") return typeof e.status === "string" ? e.status : "";
+  }
+  return null;
+}
+
+/** The chain's words for a failed call, the way the SDK gives them: "pallet.Error: what its documentation says". */
+function dispatchErrorText(api, dispatchError) {
+  if (dispatchError === undefined || dispatchError === null) return null;
+  try {
+    const module = dispatchError.module;
+    if (module !== undefined && module !== null) {
+      const meta = api.registry.findMetaError(new Uint8Array([Number(module.index), hexToU8a(String(module.error))[0]]));
+      return `${meta.section}.${meta.name}: ${meta.docs.join(" ")}`;
+    }
+  } catch {
+    // the plain form below
+  }
+  return `Tx failed: ${JSON.stringify(dispatchError)}`;
+}
+
+/** The error for a spend found in finalized block `blockHash` with a failed call: the SDK's own, when it can be built. */
+async function finalizedFailure(api, spend, blockHash, call) {
+  let message = "the call failed in a finalized block";
+  try {
+    const block = await api.rpc.chain.getBlock(blockHash);
+    const index = block.block.extrinsics.findIndex((item) => item.hash.toHex() === spend.txHash);
+    const events = index < 0 ? [] : await deps.sdk.computeChannel.finalizedExtrinsicEvents(api, blockHash, index);
+    const failed = events.find((event) => event.section === "system" && event.method === "ExtrinsicFailed");
+    message = dispatchErrorText(api, failed?.data?.dispatchError) ?? message;
+  } catch {
+    // the plain words stand
+  }
+  let callHash = null;
+  try {
+    callHash = call?.().method.hash.toHex() ?? null;
+  } catch {
+    // without it the plain error below
+  }
+  const Failed = deps.sdk.FinalizedTransactionError;
+  if (typeof Failed === "function" && typeof callHash === "string") return new Failed(message, spend.txHash, blockHash, spend.signer, callHash);
+  return Object.assign(new Error(message), { code: "TRANSACTION_FINALIZED_FAILED", outcome: "finalized_failed", txHash: spend.txHash, blockHash });
+}
+
+/**
+ * What became of a journaled spend (a channel open, a top-up) after the SDK stopped watching it. The SDK waits 120
+ * seconds for a transaction to be finalized and then calls its outcome unknown, which ends the session; but a signed
+ * transaction can get into a block until its era ends, and under load this chain takes one in the last blocks of its
+ * era. So the finalized blocks of that era are read, each once, with the SDK's own scan (the one its journal settles a
+ * spend by). Resolves with what the SDK's send would have returned once the transaction is found in one of them; null
+ * when the era ended without it or its nonce went to another transaction (it can never land: nothing was paid), or
+ * when the chain could not say within `giveUpMs`. A transaction found with a failed call is thrown the way the SDK
+ * throws it. `onWait(blocksLeft)` is told once, before the first pause; `call()` builds the call again (for its hash).
+ */
+export async function lateSpendResult(api, spend, { onWait = () => {}, giveUpMs = OPEN_FATE_WAIT_MS, call = null } = {}) {
+  const cc = deps.sdk.computeChannel;
+  if (typeof cc?.finalizedView !== "function" || typeof cc?.finalizedTransactionOutcome !== "function") return null;
+  const death = spend.eraBirth + spend.eraPeriod;
+  const giveUpAt = deps.now() + giveUpMs;
+  let through = spend.eraBirth; // every finalized block up to this one was read, and the transaction is in none of them
+  let told = false;
+  for (;;) {
+    let ended = false;
+    let left = null;
+    try {
+      const view = await cc.finalizedView(api);
+      const last = view.block < death ? view.block : death;
+      if (last > through) {
+        let events = null;
+        const rest = {
+          txHash: spend.txHash, signer: spend.signer, accountNonce: spend.accountNonce.toString(),
+          eraBirth: through.toString(), eraPeriod: (death - through).toString(),
+        };
+        const outcome = await cc.finalizedTransactionOutcome(api, view, rest, (mapped) => {
+          events = mapped;
+          return true;
+        });
+        if (outcome.phase === "finalized") return { txHash: spend.txHash, events: events ?? [], blockHash: outcome.blockHash };
+        if (outcome.phase === "failed") throw await finalizedFailure(api, spend, outcome.blockHash, call);
+        if (outcome.phase === "dead") return null;
+        through = last;
+      }
+      ended = view.block >= death;
+      left = ended ? 0 : Number(death - view.block);
+    } catch (error) {
+      if (error?.code === "TRANSACTION_FINALIZED_FAILED") throw error;
+      // the node did not answer: asked again
+    }
+    if (ended || deps.now() >= giveUpAt) return null;
+    if (told === false) {
+      told = true;
+      onWait(left);
+    }
+    await deps.sleep(LATE_SPEND_STEP_MS);
+  }
+}
+
+/**
+ * `submitter` for one session, patient with the spends the SDK journals (its prepare(): a channel open, a top-up).
+ * When the SDK's watch of one ends without an outcome, the transaction is looked for until its era ends
+ * (lateSpendResult), and the session goes on if it landed; the SDK's error stands when it did not, and when the node
+ * never took the transaction at all. The spend is handed on with the lifetime the tool really signed it for, so the
+ * SDK's journal and that wait go by the same blocks. `hear(what, info)` is told "prepared" ({ method, txHash,
+ * eraBirth, eraPeriod }), "late" ({ method, status, blocksLeft }) and "landed" ({ method, blockHash }).
+ */
+export function patientSubmitter(submitter, api, hear = () => {}) {
+  if (submitter === null || typeof submitter !== "object" || typeof submitter.prepare !== "function") return submitter;
+  const prepare = async (pallet, method, args, ...more) => {
+    const prepared = await submitter.prepare(pallet, method, args, ...more);
+    if (prepared === null || typeof prepared !== "object" || typeof prepared.send !== "function" || typeof prepared.txHash !== "string"
+      || typeof prepared.eraBirth !== "bigint" || typeof prepared.eraPeriod !== "bigint") return prepared;
+    const blocks = signedEraOf(prepared.txHash);
+    const spend = { ...prepared, ...(blocks === null ? {} : { eraPeriod: BigInt(blocks) }) };
+    hear("prepared", { method, txHash: spend.txHash, eraBirth: spend.eraBirth, eraPeriod: spend.eraPeriod });
+    const send = async () => {
+      try {
+        return await prepared.send();
+      } catch (error) {
+        const status = unconfirmedStatus(error);
+        // Any other error is an outcome; and a transaction the node never took cannot land.
+        if (status === null || status === "SubmissionError") throw error;
+        const late = await lateSpendResult(api, spend, {
+          onWait: (blocksLeft) => hear("late", { method, status, blocksLeft }),
+          call: () => submitter.api.tx[pallet][method](...args),
+        });
+        if (late === null) throw error;
+        hear("landed", { method, blockHash: late.blockHash });
+        return late;
+      }
+    };
+    return { ...spend, send };
+  };
+  return new Proxy(submitter, {
+    get(target, prop) {
+      if (prop === "prepare") return prepare;
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 // A node that keeps only recent state (on 24 December the official one no longer had that of blocks an hour old) cannot
@@ -2799,6 +3215,7 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
   const consts = chainConstants(client.api);
   let opens = 0; // channel opens the SDK was let through to sign
   let signedAt = null; // the finalized block right before the SDK signed the open: its era cannot be born earlier
+  let openTx = null; // the open as it was signed: its hash, the block its era was born at and how many blocks it lives
   let spendView = null; // the SDK's journal as this session sees it
   let session;
   try {
@@ -2844,8 +3261,17 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
       return connect.call(rt, channelId, key, ...rest);
     };
     ctx.rt = rt;
+    // The SDK gives a spend 120 seconds to be finalized; this one looks for it until its era ends (patientSubmitter).
+    const submitter = patientSubmitter(shared.submitter, client.api, (what, info) => {
+      if (what === "prepared" && String(info.method).startsWith("openChannel")) openTx = info;
+      if (what === "late") {
+        const seconds = info.blocksLeft === null ? null : Math.max(5, Math.ceil(info.blocksLeft * (blockSecondsSeen ?? DEFAULT_BLOCK_SECONDS)));
+        log(t(seconds === null ? "longSpendLateUnread" : "longSpendLate", { sec: seconds }));
+      }
+      if (what === "landed") log(t("longSpendLanded"));
+    });
     session = await cc.LongSession.open({
-      api: client.api, submitter: shared.submitter, journal: spendJournal, miner: chosen.address, endpoint: chosen.endpoint, modelIdentity: identity,
+      api: client.api, submitter, journal: spendJournal, miner: chosen.address, endpoint: chosen.endpoint, modelIdentity: identity,
       windowSeconds, maxLockSeconds: windowSeconds + Number(ceilDiv(consts.blockMs, 1000n)) + 1, maxTurns: plan.maxTurns,
       turnTimeoutSeconds: LONG_TURN_TIMEOUT_SECONDS, maxChannelPlanck: plan.cap, topUpPlanck: "required",
       // One channel: the budget holds this channel's payment and half as much for a top-up, and a channel is never
@@ -3208,8 +3634,9 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
     // An unconfirmed open the chain does not show may still be on its way: it can get into a block until its era ends,
     // and that block then has to be finalized. So the channel is looked for once more when the finalized head has
     // passed the era's end; only then "not there" means it never opened and nothing was paid.
-    if (unconfirmed && view !== null && view.channel === null && signedAt !== null && typeof view.block === "bigint") {
-      const deadAt = signedAt + OPEN_ERA_BLOCKS + OPEN_ERA_SLACK;
+    if (unconfirmed && view !== null && view.channel === null && (openTx !== null || signedAt !== null) && typeof view.block === "bigint") {
+      // The open's own era when the SDK told it (the block it was born at, and how long it lives); else a bound on it.
+      const deadAt = openTx !== null ? openTx.eraBirth + openTx.eraPeriod : signedAt + OPEN_ERA_BLOCKS + OPEN_ERA_SLACK;
       if (view.block < deadAt) {
         log(t("longOpenSettling", { sec: Math.max(5, Math.ceil(Number(deadAt - view.block) * spb)) }));
         const giveUpAt = deps.now() + OPEN_FATE_WAIT_MS;
@@ -3242,6 +3669,7 @@ async function runLongSession(client, journal, entry, chosen, ctx) {
 
 async function cmdSpend(opts, t, lang) {
   const s = settings(opts, t);
+  useSettings(s);
   const prompts = typeof opts.prompt === "string" ? [opts.prompt] : PROMPTS[lang] ?? PROMPTS.tr;
   // Without --prompt every session sends a task with a long data table (most of the compute; --input-tokens 0 leaves it out).
   const useTable = typeof opts.prompt !== "string" && s.inputTokens > 0;
@@ -3333,10 +3761,11 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
       }
     }
     const spb = long ? await blockSeconds(client.api) : DEFAULT_BLOCK_SECONDS;
+    if (s.longWindow) log(t("longWindowOn", { blocks: longestBlocks(client.api, spb).toString(), hours: longestHours(client.api, spb).toFixed(1) }));
     if (s.parallel > 1) log(t("planParallel", { n: s.parallel }));
     if (opts.yes !== true) {
       const ok = await deps.confirm(long ? t("planLong", {
-        turns: s.turns, hours: (Number(chainConstants(client.api).maxBareBlocks) * spb / 3600).toFixed(1), max: formatFlop(s.maxPerSession, 4),
+        turns: s.turns, hours: longestHours(client.api, spb).toFixed(1), max: formatFlop(s.maxPerSession, 4),
         budget: formatFlop(s.budget, 4), sessions: s.sessions,
       }) : t("plan", {
         budget: formatFlop(s.budget, 4), per: formatFlop(s.perSession, 4), max: formatFlop(maxBig(s.perSession, s.maxPerSession), 4), sessions: s.sessions,
@@ -3348,7 +3777,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
       if (fees?.high) ignoreFees = true; // seen and accepted
     }
     const tasks = taskQueue(journal, pair.address);
-    const candidates = await loadCandidates(opts, t, long);
+    const candidates = await loadCandidates(opts, t, long, s.skip);
     const catalog = await loadCatalog();
     const silent = new Map();
     const cooldown = new Set();
@@ -3665,6 +4094,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
         let chosen;
         let most = 0;
         for (const c of ranking.ok) {
+          if (pickable(c.address) === false) continue; // never a miner on the skip list, whatever the look said
           const places = await placesNow(client.api, c.address) ?? ROOMY_PLACES;
           if (places === 0) log(t("capacityGone", { host: hostOf(c.endpoint) }));
           if (places > most) [chosen, most] = [c, places];
@@ -4091,11 +4521,17 @@ async function runCommand(command, opts, t, lang) {
   try {
     await cryptoWaitReady();
     txTipRaw = tipOption(opts, t);
+    txEraBlocks = txEraSetting(process.env.KFA_TX_ERA);
+    bareWindowLimit = BARE_WINDOW_BLOCKS;
+    neverPick = new Set();
     if (opts.version === true || command === "version") log(VERSION);
     else if (command === undefined || opts.help === true || command === "help") log(t("usage", { version: VERSION }));
     else if (["status", "claim", "spend", "recover"].includes(command) && typeof opts.keystore !== "string") {
       log(t("needKeystore"));
       return 2;
+    } else if (command === "skip") {
+      const code = cmdSkip(opts, t);
+      if (code !== 0) return code;
     } else if (command === "miners") await cmdMiners(opts, t);
     else if (command === "status") await cmdStatus(opts, t);
     else if (command === "claim") await cmdClaim(opts, t);

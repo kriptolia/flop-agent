@@ -4,6 +4,7 @@ import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
   rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, tidyReply, LONG_BRIEF, LONG_FIRST_BRIEF, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, claimFetch, receiptAnswerCount, deadReceiptMinutes, newerVersion, multiplierText, dataPrompt, DATA_QUESTION,
   planLongSession, turnGnEstimate, attentionPerMillion, turnMessages, historyText, identityFromWire, FOLLOW_UPS, valueTier, longSessionOutlook, servedAgents, typicalGn, expectedGn, endsLikeOurs, turnedAway, spreadLeaders, seeded,
+  minerAddressesIn, busyDirectoryRow, modelGnPerToken,
 } from "../lib.mjs";
 import { TASKS, taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "../tasks.mjs";
 import { hexToU8a } from "@polkadot/util";
@@ -913,4 +914,61 @@ test("spreadLeaders: with few as good as the first one the next step joins them,
   assert.equal(spreadLeaders(plain, { random: () => 0 }), plain);
   assert.deepEqual(spreadLeaders([], { random: () => 0 }), []);
   assert.equal(ids(spreadLeaders([miner("a", 1)], { random: () => 0 })), "a");
+});
+
+// ---------- 0.1.29 ----------
+
+test("minerAddressesIn: the addresses in what the user wrote, or the first word that is none", () => {
+  assert.deepEqual(minerAddressesIn(A), { addresses: [A], bad: null });
+  assert.deepEqual(minerAddressesIn(` ${A}, ${B};${A}\n`), { addresses: [A, B], bad: null });
+  assert.deepEqual(minerAddressesIn(`${A} ${B}`), { addresses: [A, B], bad: null });
+  assert.deepEqual(minerAddressesIn(`${A},oops,${B}`), { addresses: [], bad: "oops" });
+  assert.deepEqual(minerAddressesIn(A.slice(0, 47)), { addresses: [], bad: A.slice(0, 47) });
+  assert.deepEqual(minerAddressesIn(`${A}x`), { addresses: [], bad: `${A}x` });
+  assert.deepEqual(minerAddressesIn(`0x${"11".repeat(32)}`).addresses, []);
+  for (const nothing of ["", "  ", ",", undefined, null]) assert.deepEqual(minerAddressesIn(nothing), { addresses: [], bad: String(nothing ?? "") });
+});
+
+test("busyDirectoryRow: a large-model miner the directory calls busy, with work paid in the last six hours", () => {
+  const large = /(?:14|27|30|32)b/i;
+  const row = (more = {}) => ({ miner: A, endpoint: "https://m.example.org", model: "qwen/qwen3-14b", ready: false, statusReason: "max_concurrency", settled6h: 12, ...more });
+  assert.equal(busyDirectoryRow(row(), large), true);
+  for (const statusReason of ["slots_full", "temporarily_paused"]) assert.equal(busyDirectoryRow(row({ statusReason }), large), true, statusReason);
+  assert.equal(busyDirectoryRow(row({ settled6h: "3" }), large), true);
+  assert.equal(busyDirectoryRow(row({ model: "qwen/qwen3-32b-fp8" }), large), true);
+  assert.equal(busyDirectoryRow(row({ ready: undefined }), large), true, "only a miner the directory calls ready is left to the other list");
+  const not = [{ ready: true }, { settled6h: 0 }, { settled6h: undefined }, { settled6h: "none" }, { settled6h: -1 }, { settled6h: null }, { model: "qwen/qwen3-8b" }, { model: undefined },
+    { statusReason: "timeout" }, { statusReason: "worker_not_ready" }, { statusReason: "float_paused" }, { statusReason: "ok" }, { statusReason: undefined }, { statusReason: "HTTP 502" }];
+  for (const more of not) assert.equal(busyDirectoryRow(row(more), large), false, JSON.stringify(more));
+  for (const junk of [null, undefined, "row", 7, []]) assert.equal(busyDirectoryRow(junk, large), false);
+});
+
+test("0.1.29: the new options are known, and their words are there in both languages", () => {
+  assert.deepEqual(unknownOptions({ "skip-miner": "x", add: "x", remove: "x", "long-window": true }), []);
+  assert.deepEqual(unknownOptions({ "skip-miners": "x", longwindow: true }), ["--skip-miners", "--longwindow"]);
+  const tr = makeT("tr");
+  const en = makeT("en");
+  const keys = ["skipActive", "badMinerAddress", "skipEmpty", "skipHeader", "skipRow", "skipAdded", "skipAlready", "skipRemoved", "skipNotListed", "skipFile", "skipOneAtATime",
+    "skipUnreadable", "badLongWindow", "longWindowNeedsTurns", "longWindowOn"];
+  for (const key of keys) {
+    assert.notEqual(tr(key), key, `tr ${key}`);
+    assert.notEqual(en(key), key, `en ${key}`);
+    assert.notEqual(tr(key), en(key), `${key} is said in each language`);
+  }
+  for (const t of [tr, en]) {
+    const usage = t("usage", { version: "0.1.29" });
+    assert.match(usage, /^  skip {5}\S/m);
+    assert.match(usage, /^  --skip-miner <\w+> +miners, spend: /m);
+    assert.match(usage, /^  --long-window +spend: /m);
+    assert.match(usage, /skip --add </);
+  }
+  assert.equal(tr("skipActive", { count: 2, hit: 1 }), "İsteğinle atlanan miner: 2 adres (1 tanesi aday listesindeydi). Bunlara istek gönderilmez, ödeme yapılmaz.");
+  assert.equal(en("longWindowOn", { blocks: 7200, hours: "3.0" }), "Long window on: a session's channel may stay open for up to 7200 blocks (about 3.0 hours). More turns fit; a session may pay more, still at most --max-per-session.");
+});
+
+test("modelGnPerToken: the network's G_n per token by the model's name; null for a model the table does not know", () => {
+  const cases = [["qwen/qwen3-4b", 9n], ["qwen/qwen3-8b", 17n], ["qwen/qwen3-14b", 30n], ["qwen/qwen3-32b-fp8", 66n], ["Qwen/Qwen3-1.7B", 4n],
+    ["qwen/qwen3-coder-30b", 7n], ["qwen/qwen3.8-27b", 52n], ["qwen/qwen4-35b-a3b-fp8", 7n], ["deepseek/deepseek-v4.1-flash-1017", 33n], ["QWEN/QWEN3-4B", 9n]];
+  for (const [model, gn] of cases) assert.equal(modelGnPerToken(model), gn, model);
+  for (const unknown of ["acme/mystery-9b", "qwen/qwen2.5-14b", "", undefined, null, "qwen/qwen3-17b"]) assert.equal(modelGnPerToken(unknown), null, String(unknown));
 });

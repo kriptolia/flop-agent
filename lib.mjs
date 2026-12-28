@@ -56,7 +56,39 @@ export const KNOWN_OPTIONS = [
   "keystore", "budget", "per-session", "max-per-session", "sessions", "model", "prompt", "max-tokens", "claim",
   "allow-unproven", "no-wait", "no-github", "send", "wait", "yes", "lang", "rpc", "limit", "pause", "help", "version", "all", "retry-minutes",
   "ignore-fees", "max-fee-multiplier", "input-tokens", "ignore-busy", "turns", "parallel", "tip", "new",
+  "skip-miner", "add", "remove", "long-window",
 ];
+
+/**
+ * The miner addresses in what the user wrote for --skip-miner, `skip --add` or `skip --remove`: one address, or several
+ * with commas or spaces between them. { addresses, bad }: `bad` is the first word that is no address (null when all are).
+ * Only the shape is looked at here; the checksum is the caller's to check.
+ */
+export function minerAddressesIn(text) {
+  const words = String(text ?? "").split(/[\s,;]+/).filter((w) => w !== "");
+  const addresses = [];
+  for (const word of words) {
+    if (SS58.test(word) === false) return { addresses: [], bad: word };
+    if (addresses.includes(word) === false) addresses.push(word);
+  }
+  return { addresses, bad: words.length === 0 ? String(text ?? "") : null };
+}
+
+/**
+ * A row of the community directory's full list (GET /api/miners?all=1) that is worth a look although the directory does
+ * not call it ready: a large model, work paid in the last six hours, and no free place right now by the directory's count
+ * ("max_concurrency", "slots_full") or a pause of its own ("temporarily_paused"). On 26 December 433 of the 1,399
+ * large-model miners were listed that way against 631 ready ones, and they were the busier and the more reliable ones
+ * (366 sessions settled in 24 hours against 268, 88% settled against 78%, both medians). The directory counts a miner's
+ * unused offers as taken places; a channel opened without an offer needs a free place on the chain, which this tool
+ * reads itself.
+ */
+export function busyDirectoryRow(row, largeModel) {
+  if (row === null || typeof row !== "object" || row.ready === true) return false;
+  if (largeModel.test(String(row.model ?? "")) === false) return false;
+  if (["max_concurrency", "slots_full", "temporarily_paused"].includes(row.statusReason) === false) return false;
+  return Number(row.settled6h) > 0;
+}
 
 /** True when version `a` (x.y.z) is newer than `b`. */
 export function newerVersion(a, b) {
@@ -657,6 +689,23 @@ const ATTENTION_PER_MILLION = [
   [/qwen2\.5-32b/i, 1311n], [/qwen2\.5-14b/i, 983n], [/qwen2\.5-7b/i, 401n],
 ];
 
+/**
+ * G_n per token of the models the network serves (flop_meter: 2·P_active / 10⁹; the gateway catalog's and the model
+ * registry's figures of 17–23 December 2026). For a miner the catalog does not price: until 0.1.29 every such miner was
+ * planned at the 14B figure, so a 4B one showed twice the vouchers it can earn and got a window, and a payment, twice
+ * what its turns need, and a 32B one a window too short for its turns.
+ */
+const GN_PER_TOKEN = [
+  [/qwen3-coder-30b/i, 7n], [/qwen3\.8-27b/i, 52n], [/qwen3-32b/i, 66n], [/qwen3-14b/i, 30n], [/qwen3-8b/i, 17n], [/qwen3-4b/i, 9n], [/qwen3-1\.7b/i, 4n],
+  [/qwen4-35b/i, 7n], [/deepseek-v4\.1/i, 33n],
+];
+
+/** G_n per token for `model` by its name (see GN_PER_TOKEN), or null for a model the table does not know. */
+export function modelGnPerToken(model) {
+  for (const [pattern, value] of GN_PER_TOKEN) if (pattern.test(String(model))) return value;
+  return null;
+}
+
 /** Attention G_n per million context steps for `model` (see ATTENTION_PER_MILLION). */
 export function attentionPerMillion(model, gnPerToken) {
   for (const [pattern, value] of ATTENTION_PER_MILLION) if (pattern.test(String(model))) return value;
@@ -726,6 +775,7 @@ Komutlar:
   claim    Faucet'ten agent hibesi ister (ilk seferde başlangıç hibesi; sonra son hibeden beri ödediğinin 2 katı, en az 10 FLOP; arada ödemesi kesinleşmiş bir oturum gerekir)
   spend    En uygun miner'la ödemeli oturumlar açar; takılan kanalı kendisi iade eder
   recover  Bekleyen kanalları kontrol eder; süresi dolanı iade eder
+  skip     Aracın hiç seçmeyeceği miner'ların listesi (ör. kendi madencin): --add <adres> ekler, --remove <adres> çıkarır; seçeneksiz yazınca listeyi gösterir
 
 Seçenekler:
   --keystore <dosya>        DID Studio'dan indirilen flop-wallet-*.json (miners dışında gerekli)
@@ -740,8 +790,10 @@ Seçenekler:
   --max-tokens <n>          spend: yanıt uzunluğu (varsayılan 1024; --turns ile 256)
   --turns <n>               spend: çok turlu oturum: tek kanalda tablo ve ardından n soru-cevap, sonra kanal kapatılıp ödetilir (2–40; 12 öneriyoruz, ağ çok yoğunken 5). Aynı ödemeyle çok daha fazla hesaplama, yani voucher; oturum ödemesi --max-per-session ile sınırlı, bir oturum en çok ~2 saat sürer
   --parallel <n>            spend: --turns ile: aynı anda en çok n oturum, her biri ayrı bir miner'da (varsayılan 1, en çok 5; 3 öneriyoruz). Aynı sürede daha çok hesaplama; ödeme ve ücret oturum başına aynı kalır
+  --long-window             spend: --turns ile: kanal penceresi iki katına kadar uzar (en çok 7200 blok, ~3 saat; yazmazsan 3600). Aynı açılış ücretine daha çok tur sığar, yani FLOP başına daha çok voucher; oturum daha uzun sürer ve ödemesi büyüyebilir (--max-per-session yetmeli)
   --claim                   spend: bakiye azalınca faucet'ten iste
   --allow-unproven          FLOPScan verisi olmayan ya da son 2 saatte ödeme almamış miner'ları da dene
+  --skip-miner <adres>      miners, spend: bu miner bu çalıştırmada hiç seçilmez (virgülle birkaç adres yazılabilir). Kalıcı liste için: skip --add <adres>
   --all                     elenen miner'ları tek tek göster
   --retry-minutes <dk>      claim: faucet meşgul ya da boşken bu kadar dakika boyunca tekrar dener (en çok 720)
   --new                     claim: kayıtlı eski talebi bırakır, yeni bir talep imzalar (talep saatlerdir "sırada" kalıp ödenmiyorsa)
@@ -765,6 +817,18 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     loadingMinersAgain: "Son taramanın en iyi {count} miner'ı yeniden kontrol ediliyor; yarım dakika kadar sürer...",
     githubFound: "GitHub'dan {count} miner adresi okundu.",
     directoryFound: "Topluluk miner rehberinden {count} yeni miner adresi eklendi (büyük modeller).",
+    skipActive: "İsteğinle atlanan miner: {count} adres ({hit} tanesi aday listesindeydi). Bunlara istek gönderilmez, ödeme yapılmaz.",
+    badMinerAddress: "{name} için geçerli bir miner adresi yaz: 5 ile başlayan 48 karakterlik adres, eksiksiz (yazılan: {value}).",
+    skipEmpty: "Atlama listen boş. Eklemek için: node kfa.mjs skip --add <miner adresi>",
+    skipHeader: "Atlama listen ({count} miner). Araç bunları hiç seçmez (miners ve spend):",
+    skipRow: "  {address}  (eklendi: {date})",
+    skipAdded: "Eklendi: {address}",
+    skipAlready: "Zaten listede: {address}",
+    skipRemoved: "Listeden çıkarıldı: {address}",
+    skipNotListed: "Listede yok: {address}",
+    skipFile: "Liste bu bilgisayarda tutulur: {file}",
+    skipOneAtATime: "skip: --add ve --remove aynı komutta kullanılamaz; ayrı ayrı çalıştır.",
+    skipUnreadable: "Atlama listesi okunamadı: {file}. Araç bu listeyi okuyamadan miner seçmez, yoksa atlamasını istediğin miner'ı seçebilirdi. Dosyayı sil ve miner'ları yeniden ekle: node kfa.mjs skip --add <miner adresi>",
     githubFail: "GitHub okunamadı ({error}); paketteki liste kullanılıyor.",
     rankHeader: "Uygun miner'lar (en iyi önce):",
     rankRow: "{i}. {host}  {model}  PAID(2sa) {paid}  iade {refunded}  son ödeme {last}  kuyruk {inflight}  ödeme {escrow} FLOP  puan {score}{note}",
@@ -841,6 +905,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     longOldRecord: "     Kanal açılmadı: önceki bir işlemin kaydı kapatılamadı, çünkü bağlanılan düğüm o saatin bloklarını artık tutmuyor. Hiçbir şey ödenmedi. Eski blokları tutan bir düğümle bir kez çalıştır: komutun sonuna --rpc {rpc} ekle.",
     oldRecordSettled: "     Önceki çalıştırmadan kalan bir kanal açma kaydı kapatıldı: o işlem hiçbir bloğa girmemiş, bir şey ödenmemiş.",
     longOpenUnconfirmed: "     Kanal açma işlemi gönderildi ama ağ blokları geç kesinleştiği için sonucu zamanında doğrulanamadı ({error}); miner'a soru gönderilmedi.",
+    longSpendLate: "     Kanal işlemi 120 sn içinde kesinleşmedi (ağ yoğun). Vazgeçilmedi: işlemin ömrü bitene kadar zincire bakılıyor (en çok ~{sec} sn)…",
+    longSpendLateUnread: "     Kanal işlemi 120 sn içinde kesinleşmedi (ağ yoğun). Vazgeçilmedi: işlemin ömrü bitene kadar zincire bakılıyor…",
+    longSpendLanded: "     İşlem kesinleşti; oturum devam ediyor.",
     longUnconfirmed: "[{n}] Kanal açılışı doğrulanamadı; miner'ın suçu değil, ağ yavaş. Kanal açıldıysa ödeme kilitli kalır ve pencere bitince (~{min} dk) iade edilir: recover --send ya da sonraki spend bunu yapar.",
     unsignedSpend: "     Kanal açılmadı: bağlanılan RPC ucunun zincir görünümü şu an geride olduğu için FLOP'un SDK'sı işlemi imzalamadı ({error}). Hiçbir şey gönderilmedi, ücret ödenmedi; {sec} sn sonra yeniden denenecek.",
     unsignedStop: "Bağlanılan RPC ucunun zincir görünümü üst üste {n} kez geride kaldı; hiçbir şey ödenmedi. Birkaç dakika sonra yeniden çalıştır; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
@@ -853,6 +920,9 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     badTurns: "--turns için 2 ile {max} arasında bir tam sayı yazın (yazılan: {value}).",
     badParallel: "--parallel için 1 ile {max} arasında bir tam sayı yazın (yazılan: {value}).",
     parallelNeedsTurns: "--parallel yalnız çok turlu oturumlarla çalışır: komuta --turns 12 de ekle.",
+    badLongWindow: "--long-window değer almaz: yalnız --long-window yaz (yazılan: {value}).",
+    longWindowNeedsTurns: "--long-window yalnız çok turlu oturumlarla çalışır: komuta --turns 12 de ekle.",
+    longWindowOn: "Uzun pencere açık: bir oturumun kanalı en çok {blocks} blok (~{hours} saat) açık kalabilir. Daha çok tur sığar; oturum ödemesi büyüyebilir, sınırı yine --max-per-session.",
     planParallel: "Aynı anda en çok {n} oturum sürecek, her biri ayrı bir miner'da. Satır başındaki [1], [2]... oturumun numarasıdır.",
     parallelFinishing: "Yeni oturum açılmayacak; süren {n} oturum bitirilip ödeniyor. Bu pencere açık kalsın.",
     longStoppingMany: "Durduruluyor: süren {n} oturumun her biri, turu bitince kapatılacak (yapılan işin ödenebilmesi için ~10 dk sürebilir). Hemen çıkmak için tekrar Ctrl+C (kanallar sonra recover ile iade alınır).",
@@ -1057,6 +1127,7 @@ Commands:
   claim    Ask the faucet for the agent grant (the starter grant first; then twice what you paid since the last grant, at least 10 FLOP; a settled session in between)
   spend    Open paid sessions with the best miner; refunds a stuck channel by itself
   recover  Check pending channels; refund the expired ones
+  skip     The list of miners the tool never picks (e.g. your own miner): --add <address> adds one, --remove <address> takes one off; without an option it shows the list
 
 Options:
   --keystore <file>         flop-wallet-*.json from DID Studio (needed except for miners)
@@ -1071,8 +1142,10 @@ Options:
   --max-tokens <n>          spend: reply length (default 1024; 256 with --turns)
   --turns <n>               spend: multi-turn sessions: one channel, the table and then n questions and answers, then the channel is closed and paid (2–40; we suggest 12, or 5 while the network is very busy). Far more compute, so vouchers, for the same payment; a session pays at most --max-per-session and takes at most about 2 hours
   --parallel <n>            spend: with --turns: at most n sessions side by side, each on its own miner (default 1, at most 5; we suggest 3). More compute in the same time; payment and fees per session stay the same
+  --long-window             spend: with --turns: the channel's window may be up to twice as long (at most 7200 blocks, about 3 hours; 3600 without it). More turns for the same open fee, so more vouchers per FLOP; a session takes longer and may pay more (--max-per-session has to cover it)
   --claim                   spend: ask the faucet when the balance runs low
   --allow-unproven          also try miners with no FLOPScan data or no paid session in the last 2 hours
+  --skip-miner <address>    miners, spend: this miner is never picked in this run (several addresses with commas). For a list that stays: skip --add <address>
   --all                     show every skipped miner
   --retry-minutes <min>     claim: while the faucet is busy or empty, keep trying for this many minutes (at most 720)
   --new                     claim: drops the saved request and signs a new one (when a request stays "queued" for hours and is not paid)
@@ -1096,6 +1169,18 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     loadingMinersAgain: "Checking the {count} best miners of the last look again; this takes about half a minute...",
     githubFound: "Read {count} miner endpoints from GitHub.",
     directoryFound: "Added {count} new miner endpoints from the community directory (large models).",
+    skipActive: "Miners skipped at your request: {count} ({hit} of them were among the candidates). They are not asked and not paid.",
+    badMinerAddress: "{name} takes a miner address: all 48 characters, starting with 5 (got: {value}).",
+    skipEmpty: "Your skip list is empty. To add a miner: node kfa.mjs skip --add <miner address> --lang en",
+    skipHeader: "Your skip list ({count} miners). The tool never picks them (miners and spend):",
+    skipRow: "  {address}  (added: {date})",
+    skipAdded: "Added: {address}",
+    skipAlready: "Already on the list: {address}",
+    skipRemoved: "Taken off the list: {address}",
+    skipNotListed: "Not on the list: {address}",
+    skipFile: "The list is kept on this computer: {file}",
+    skipOneAtATime: "skip: --add and --remove cannot be used in one command; run them one after the other.",
+    skipUnreadable: "The skip list could not be read: {file}. The tool picks no miner without it, or it might pick the one you wanted skipped. Delete the file and add the miners again: node kfa.mjs skip --add <miner address> --lang en",
     githubFail: "GitHub could not be read ({error}); using the bundled list.",
     rankHeader: "Usable miners (best first):",
     rankRow: "{i}. {host}  {model}  paid(2h) {paid}  refunded {refunded}  last paid {last}  queue {inflight}  pays {escrow} FLOP  score {score}{note}",
@@ -1172,6 +1257,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     longOldRecord: "     No channel was opened: the record of an earlier transaction could not be settled, because the connected node no longer keeps the blocks of that time. Nothing was paid. Run once through a node that keeps old blocks: add --rpc {rpc} to the end of the command.",
     oldRecordSettled: "     The record of a channel open left by an earlier run was settled: that transaction never got into a block, and nothing was paid.",
     longOpenUnconfirmed: "     The open transaction was sent, but the network finalizes blocks late, so its outcome was not confirmed in time ({error}); the miner was asked nothing.",
+    longSpendLate: "     The channel transaction was not finalized within 120 s (the network is busy). Not given up: the chain is watched until the transaction's lifetime ends (~{sec} s at most)…",
+    longSpendLateUnread: "     The channel transaction was not finalized within 120 s (the network is busy). Not given up: the chain is watched until the transaction's lifetime ends…",
+    longSpendLanded: "     The transaction was finalized; the session goes on.",
     longUnconfirmed: "[{n}] The channel open could not be confirmed; not the miner's fault, the network is slow. If the channel opened, the payment stays locked and is refunded when the window ends (~{min} min): recover --send or the next spend does it.",
     unsignedSpend: "     No channel was opened: the RPC endpoint's view of the chain is behind right now, so FLOP's SDK did not sign ({error}). Nothing was sent and no fee was paid; trying again in {sec} s.",
     unsignedStop: "The RPC endpoint's view of the chain was behind {n} times in a row; nothing was paid. Run again in a few minutes; if it keeps happening, add --rpc {rpc} to the end of the command to use another endpoint.",
@@ -1184,6 +1272,9 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     badTurns: "--turns takes a whole number from 2 to {max} (got: {value}).",
     badParallel: "--parallel takes a whole number from 1 to {max} (got: {value}).",
     parallelNeedsTurns: "--parallel works with multi-turn sessions only: add --turns 12 to the command too.",
+    badLongWindow: "--long-window takes no value: write just --long-window (got: {value}).",
+    longWindowNeedsTurns: "--long-window works with multi-turn sessions only: add --turns 12 to the command too.",
+    longWindowOn: "Long window on: a session's channel may stay open for up to {blocks} blocks (about {hours} hours). More turns fit; a session may pay more, still at most --max-per-session.",
     planParallel: "At most {n} sessions run side by side, each on its own miner. The [1], [2]... at the start of a line is the session's number.",
     parallelFinishing: "No new session will open; the {n} running session(s) are finished and paid. Keep this window open.",
     longStoppingMany: "Stopping: each of the {n} running sessions is closed once its turn ends (up to ~10 min, until it can pay for the work done). Press Ctrl+C again to quit at once (then recover refunds the channels).",
