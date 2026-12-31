@@ -801,7 +801,7 @@ Seçenekler:
   --ignore-fees             spend: ağ ücretleri yüksekken de harca (normalde --yes ile başlamaz)
   --ignore-busy             spend: ağ çok yoğunken de başla (oturumların çoğu iadeyle biterken; normalde --yes ile başlamaz)
   --max-fee-multiplier <x>  spend: SDK'nın ücret çarpanı sınırı (varsayılan 50, en çok 100); yüksek ücreti kabul ediyorsan yükselt
-  --tip <FLOP>              spend, recover: kanal açma işlemine eklenen bahşiş (varsayılan 0.1; 0 kapatır, en çok 1). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; ~0.05'in üstü önceliği artırmaz. İadeye en çok 0.1 eklenir
+  --tip <FLOP>              spend, recover: kanal açma işlemine eklenen bahşiş (varsayılan 0.1; 0 kapatır, en çok 1). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; yükseği sırayı öne alır. İadeye iki katı, en çok 0.2 eklenir
   --send                    recover: iadeyi gönder (yoksa yalnız gösterir)
   --wait                    recover: süre dolana kadar bekleyip iadeyi gönder
   --yes                     onay sormadan başla
@@ -1034,7 +1034,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     claimUnknown: "Faucet sonucu belirsiz ({detail}). Aynı istek (nonce {nonce}) bir sonraki claim'de tekrar gönderilir; birkaç saat sonra claim'i yeniden çalıştır.",
     tooManyFails: "Üst üste {n} oturum olmadı; ağ ya da miner'lar şu an çok yoğun olabilir. Ücret boşa gitmesin diye durduruldu; 30–60 dakika sonra tekrar dene.",
     tooManyFree: "Üst üste {n} kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı. Bloklar dolu ve bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip {more} ekleyip tekrar dene.",
-    tooManyFreeTipped: "Üst üste {n} kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı. Ağ şu an çok sıkışık; bahşişin yeterli, daha yükseği sırayı öne almaz. 30–60 dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
+    tooManyFreeTipped: "Üst üste {n} kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı. Ağ şu an çok sıkışık; bahşişin zaten yüksek. 30–60 dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
     tooManyUnsent: "Üst üste {n} kanal açılamadı; hiçbiri ağa gönderilemedi, ödeme ya da ücret çıkmadı. Sorun bağlanılan düğümde ya da miner'larda olabilir: birkaç dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc {rpc} ekle.",
     congested: "Ağ şu an çok yoğun: son 2 saatte miner'lara açılan kanalların yalnız %{pct}'i ödendi ({paid} ödendi, {bad} olmadı; FLOPScan). Böyle zamanlarda oturumların çoğu iadeyle biter ve ağ ücreti boşa gider; 30–60 dakika sonra denemeni öneririz.",
     congestedAsk: "Yine de devam edilsin mi? (e/h)",
@@ -1064,7 +1064,7 @@ Parola sorulduğunda yazarken görünmez (ya da FLOP_KEY_PASSWORD ortam değişk
     badExtra: "Komutta anlaşılmayan kelime var: {words}. Her seçenek adı iki tireyle başlar ve tek değer alır (ör. --budget 5); --prompt metnini tırnak içine yaz.",
     badAmount: "{name} için bir FLOP tutarı yaz, ör. 3 ya da 0.9 (yazılan: \"{value}\").",
     badTip: "--tip için 0 ile {max} arasında bir FLOP tutarı yaz, ör. 0.3 (yazılan: \"{value}\").",
-    tipNote: "Bahşiş: kanal açma işlemine {tip} FLOP eklenir (ağ ücretine ek). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; ~{enough} FLOP'un üstündeki bahşiş sırayı öne almaz. Değiştirmek için komutun sonuna ör. --tip 0.2, kapatmak için --tip 0 ekle.",
+    tipNote: "Bahşiş: kanal açma işlemine {tip} FLOP eklenir (ağ ücretine ek). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; daha yüksek bahşiş sırayı öne alır, ama {usual} çoğu zaman yeter. Değiştirmek için komutun sonuna ör. --tip 0.2, kapatmak için --tip 0 ekle.",
     tipOff: "Bahşiş kapalı (--tip 0): bloklar doluyken işlemler bloğa giremeyebilir.",
     badInt: "{name} için pozitif bir tam sayı yaz, ör. 5 (yazılan: \"{value}\").",
     passwordPrompt: "Cüzdan (DID) parolası (yazarken görünmez): ",
@@ -1153,7 +1153,7 @@ Options:
   --ignore-fees             spend: spend even while network fees are high (otherwise --yes does not start)
   --ignore-busy             spend: start even while the network is very busy (most sessions ending in refunds; by default it does not start under --yes)
   --max-fee-multiplier <x>  spend: the SDK's fee multiplier ceiling (default 50; at most 100), if you accept high fees
-  --tip <FLOP>              spend, recover: the tip added to a channel open (default 0.1; 0 turns it off, at most 1). While blocks are full an untipped transaction does not get in; above ~0.05 a tip adds no priority. A refund gets at most 0.1
+  --tip <FLOP>              spend, recover: the tip added to a channel open (default 0.1; 0 turns it off, at most 1). While blocks are full an untipped transaction does not get in; a higher one goes first. A refund gets twice this, at most 0.2
   --send                    recover: submit (otherwise only shows)
   --wait                    recover: wait until refundable, then submit
   --yes                     start without asking
@@ -1386,7 +1386,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     claimUnknown: "Faucet outcome unknown ({detail}). The same request (nonce {nonce}) is sent again on the next claim; run claim again in a few hours.",
     tooManyFails: "{n} failed sessions in a row; the network or the miners may be very busy right now. Stopped so fees are not wasted; try again in 30–60 minutes.",
     tooManyFree: "{n} channels in a row could not open; none of them cost a payment or a fee. Blocks are full and your tip is too low to get into one: add --tip {more} to the command and try again.",
-    tooManyFreeTipped: "{n} channels in a row could not open; none of them cost a payment or a fee. The network is very busy right now; your tip is enough, and a higher one does not move an open further ahead. Try again in 30–60 minutes; if it keeps happening, add --rpc {rpc} to the command to use another endpoint.",
+    tooManyFreeTipped: "{n} channels in a row could not open; none of them cost a payment or a fee. The network is very busy right now, and your tip is already high. Try again in 30–60 minutes; if it keeps happening, add --rpc {rpc} to the command to use another endpoint.",
     tooManyUnsent: "{n} channels in a row could not open; none of them was sent to the network, so no payment or fee left the wallet. The connected node or the miners may be the problem: try again in a few minutes; if it keeps happening, add --rpc {rpc} to the end of the command to use another endpoint.",
     congested: "The network is very busy right now: only {pct}% of the channels opened to miners in the last 2 hours were paid ({paid} paid, {bad} failed; FLOPScan). At such times most sessions end in a refund and the network fees are lost; we suggest trying again in 30–60 minutes.",
     congestedAsk: "Continue anyway? (y/n)",
@@ -1416,7 +1416,7 @@ The password prompt hides what you type (or use the FLOP_KEY_PASSWORD environmen
     badExtra: "The command has words the tool does not understand: {words}. Each option name starts with two dashes and takes one value (e.g. --budget 5); put the --prompt text in quotes.",
     badAmount: "Write a FLOP amount for {name}, e.g. 3 or 0.9 (got \"{value}\").",
     badTip: "--tip takes a FLOP amount from 0 to {max}, e.g. 0.3 (got \"{value}\").",
-    tipNote: "Tip: {tip} FLOP is added to a channel open (on top of the network fee). While blocks are full an untipped transaction does not get into one; a tip above ~{enough} FLOP does not move it further ahead. To change it add e.g. --tip 0.2 to the command, to turn it off --tip 0.",
+    tipNote: "Tip: {tip} FLOP is added to a channel open (on top of the network fee). While blocks are full an untipped transaction does not get into one; a higher tip moves it further ahead, but {usual} is usually enough. To change it add e.g. --tip 0.2 to the command, to turn it off --tip 0.",
     tipOff: "The tip is off (--tip 0): while blocks are full, transactions may not get into a block.",
     badInt: "Write a positive whole number for {name}, e.g. 5 (got \"{value}\").",
     passwordPrompt: "Wallet (DID) password (hidden): ",

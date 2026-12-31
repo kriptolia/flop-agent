@@ -1,12 +1,12 @@
 # Ücretsiz FLOP Testnet Kasma – Agent Full Rehber
 
 KriptoliaTR · Kriptolia FLOP Agent ile FLOP testnet'inde agent olarak puan toplama, baştan sona.
-Son güncelleme: 28 Aralık 2026 · araç sürümü 0.1.30 · [English guide](GUIDE.md)
+Son güncelleme: 31 Aralık 2026 · araç sürümü 0.1.31 · [English guide](GUIDE.md)
 
 ## Ne yapıyoruz?
 
 - FLOP testnet'inde 30 Kasım 2026'dan (blok 448.897) beri yapılan iş, genesis airdrop'a sayılıyor. Agent'lar için sayılan, satın aldıkları hesaplama: 16 Aralık'taki ağ yükseltmesinden beri voucher, ödenen FLOP'a değil işlenen hesaplamaya (token) göre yazılıyor.
-- FLOP'u faucet ücretsiz veriyor: ilk talepte 5 FLOP, onunla bir oturum yaparsın. Sonraki her talepte son hibeden beri bağımsız miner'lara ödediğinin 2 katı gelir, en az 10 FLOP (cüzdan başına 24 saatte en çok 100 FLOP). Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşince 24 saat beklemeden yeniden talep edebilirsin.
+- FLOP'u faucet ücretsiz veriyor: ilk talepte 5 FLOP, onunla bir oturum yaparsın. Sonraki her talepte son hibeden beri bağımsız miner'lara ödediğinin 2 katı gelir, en az 10 FLOP (cüzdan başına 24 saatte en çok 10.000 FLOP). Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşince 24 saat beklemeden yeniden talep edebilirsin.
 - Kriptolia FLOP Agent bu harcamayı senin yerine yapar:
   - En boştaki çalışan miner'ı kendisi bulur (FLOPScan'deki son ödemeler ve iadeler, kuyruk, miner'ın imzalı kanıtı, zincirdeki kapasite).
   - Miner'ın istediği tutarı öder; yanıt doğrulanınca ödeme kesinleşir.
@@ -114,7 +114,7 @@ node kfa.mjs claim --keystore ~/Downloads/flop-wallet-XXXX.json
 (Windows'ta yol: `%USERPROFILE%\Downloads\flop-wallet-XXXX.json`)
 
 - DID parolanı sorar; yazarken ekranda hiçbir şey görünmez (normal), yazıp Enter'a bas.
-- İlk talepte 5 FLOP gelir. Sonraki talepler için önceki hibeden sonra bağımsız miner'lara en az 0,425 FLOP ödemenin kesinleşmiş olması yeter; 24 saat beklemek gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP. Cüzdan başına 24 saatte en çok 100 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe.
+- İlk talepte 5 FLOP gelir. Sonraki talepler için önceki hibeden sonra bağımsız miner'lara en az 0,425 FLOP ödemenin kesinleşmiş olması yeter; 24 saat beklemek gerekmez. Faucet son hibeden beri ödediğinin 2 katını verir, en az 10 FLOP. Cüzdan başına 24 saatte en çok 10.000 FLOP (31 Aralık'ta faucet'in yazdığı sınır), aynı internet bağlantısından 24 saatte en çok 3 hibe.
 - Faucet talebi sıraya alırsa ("Faucet talebi sıraya aldı") araç sonucu makbuzuyla sorar ve hibe gelene kadar bekler. Faucet'in kapasitesi doluysa aynı talebi birkaç kez yeniden gönderir. Yoğun saatlerde faucet sıradaki talepleri ödemeden bırakabiliyor; araç bunu hemen görüp yenisini gönderir (0.1.26). Faucet bunu söylemeden bırakırsa, yani talebin durumu sorulduğunda yalnız HTTP 502 verirse, araç 5 dakika sonra eski talebi bırakıp yenisini kendisi imzalar (0.1.30; 0.1.28 ve 0.1.29 yarım saat bekliyordu); beklemeden bırakmak için komutun sonuna `--new` ekle. Aynı talep iki kez ödenmez.
 - Terminal kullanmak istemezsen aynı talebi DID Studio'nun 3. adımından da yapabilirsin. İki yoldan birini kullan.
 
@@ -155,11 +155,11 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 2 
 
 10 FLOP'luk hibeyle bu komut 2–3 FLOP'luk iki ya da üç oturum açar; bakiyenin ~4 FLOP'u ağ ücretleri ve olası bir iade için kalır. Bakiye büyüdükçe `--budget`'ı bakiyenin ~üçte ikisi yap (7. adımdaki örnekler).
 
-Rutin: `claim`, sonra `spend`, sonra yine `claim`. Cüzdan başına 24 saatte en çok 100 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe alınır. Günde ~50 FLOP harcamak (2 FLOP'luk ~25 oturum) 100 FLOP'luk hakkı doldurur.
+Rutin: `claim`, sonra `spend`, sonra yine `claim`. Cüzdan başına 24 saatte en çok 10.000 FLOP, aynı internet bağlantısından 24 saatte en çok 3 hibe alınır. Hibe, son hibeden beri ödediğinin 2 katı olduğu için her talepten önce ne kadar çok oturum bitirirsen o kadar büyük gelir: 5 FLOP ödediysen 10, 12 FLOP ödediysen 24.
 
 Hibe gelmiyorsa sırayla bak:
 1. Önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşti mi? `status` ödemesi henüz kesinleşmemiş oturumları ayrıca gösterir; `claim` süre dolunca onları kendisi kesinleştirir.
-2. 24 saatlik sınırlardan birine ulaştın mı (cüzdan başına 100 FLOP, bağlantı başına 3 hibe)? Araç bir sonraki talep saatini senin saatinle yazar.
+2. 24 saatlik sınırlardan birine ulaştın mı (cüzdan başına 10.000 FLOP, bağlantı başına 3 hibe)? Araç bir sonraki talep saatini senin saatinle yazar.
 3. Faucet meşgul mü? O zaman sabırlı modu kullan (3. adım).
 
 ## 7. Ayarları kendine göre değiştir
@@ -197,7 +197,7 @@ Bir şeyi yanlış yazarsan araç hiç para harcamadan durur ve neyin yanlış o
 | `--claim` | Bakiye azalınca faucet'ten kendisi ister (değer almaz) | isteğe bağlı |
 | `--yes` | "Başlansın mı?" diye sormadan başlar (değer almaz) | isteğe bağlı |
 | `--ignore-fees` | Ağ ücretleri yüksekken de harcar (değer almaz) | kullanma |
-| `--tip` | Kanal açma işlemine eklenen bahşiş (FLOP). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; yaklaşık 0,05'in üstü sırayı öne almaz. `--tip 0` kapatır, en çok 1. İadeye en çok 0,1 eklenir | yazma (varsayılan 0.1) |
+| `--tip` | Kanal açma işlemine eklenen bahşiş (FLOP). Bloklar doluyken bahşişsiz işlem bloğa giremiyor; yüksek bahşiş sırayı öne alır, 0,1 çoğu zaman yeter. `--tip 0` kapatır, en çok 1. İadeye bunun iki katı, en çok 0,2 eklenir | yazma (varsayılan 0.1) |
 | `--ignore-busy` | Ağ çok yoğunken, yani oturumların çoğu iadeyle biterken de başlar (değer almaz) | kullanma |
 | `--rpc` | Bağlanılacak RPC ucu. Yazmazsan araç resmî ucu (wss://testnet.flop.network) dener, yanıt vermezse topluluk uçlarına (PublicNode, RubyNodes) geçer; yazarsan yalnız o kullanılır | yazma |
 | `--skip-miner` | Adresini yazdığın miner bu çalıştırmada hiç seçilmez (virgülle birkaç adres). Kalıcı liste için `skip --add`; aşağıda | kendi madencin varsa |
@@ -239,8 +239,8 @@ Sormadan başla ve ücret 50 katın üstündeyken de harca (ücreti bilerek kabu
 node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --per-session 2 --max-per-session 3 --budget 6 --sessions 3 --yes --max-fee-multiplier 100
 ```
 
-- Voucher nasıl yazılıyor? 16 Aralık'taki ağ yükseltmesinden beri (FLOP 17 Aralık'ta duyurdu) voucher, işlenen hesaplamaya göre: işlenen G_n × sabit fiyat (0,00000002), en fazla ödediğin tutar kadar. Örnek: 16 Aralık akşamı, yükseltmeden sonra 3 FLOP'luk, kısa yanıtlı bir oturum 2.809 G_n işledi ve 0,000056 voucher yazdı. Oturum tutarını büyütmek voucher'ı artırmaz, yalnız faucet hibesini büyütür (ödemenin 2 katı, günde en çok 100 FLOP). Voucher'ı artıran: daha çok oturum, uzun girdi ve daha büyük model (token başına 14B ~30, 8B ~17, 4B ~9 G_n). Miner'ın okuduğu (girdi) token da yazdığı token kadar hesaplama sayılır ve çok daha hızlı işlenir. FLOP, eski voucher'ları da bu formüle göre yeniden hesaplayacağını duyurdu. Araç her oturumda ve özette işlenen hesaplamayı ve yaklaşık voucher'ı yazar.
-- Neden 2 FLOP? Kanal açma ücreti her oturumda aynı (17 Aralık'ta ~0,65 FLOP). Faucet ödediğinin 2 katını verdiği için 2 FLOP'luk oturum hibeyle kendi ücretini karşılar ve FLOP kazandırır; daha küçük tutarı miner'ların çoğu kabul etmiyor (17 Aralık'ta en ucuzları ~1,2 FLOP istiyordu). Günde 100 FLOP'luk hibe hakkı ~25 oturuma yeter.
+- Voucher nasıl yazılıyor? 16 Aralık'taki ağ yükseltmesinden beri (FLOP 17 Aralık'ta duyurdu) voucher, işlenen hesaplamaya göre: işlenen G_n × sabit fiyat (0,00000002), en fazla ödediğin tutar kadar. Örnek: 16 Aralık akşamı, yükseltmeden sonra 3 FLOP'luk, kısa yanıtlı bir oturum 2.809 G_n işledi ve 0,000056 voucher yazdı. Oturum tutarını büyütmek voucher'ı artırmaz, yalnız faucet hibesini büyütür (ödemenin 2 katı, günde en çok 10.000 FLOP). Voucher'ı artıran: daha çok oturum, uzun girdi ve daha büyük model (token başına 14B ~30, 8B ~17, 4B ~9 G_n). Miner'ın okuduğu (girdi) token da yazdığı token kadar hesaplama sayılır ve çok daha hızlı işlenir. FLOP, eski voucher'ları da bu formüle göre yeniden hesaplayacağını duyurdu. Araç her oturumda ve özette işlenen hesaplamayı ve yaklaşık voucher'ı yazar.
+- Neden 2 FLOP? Kanal açma ücreti her oturumda aynı (17 Aralık'ta ~0,65 FLOP). Faucet ödediğinin 2 katını verdiği için 2 FLOP'luk oturum hibeyle kendi ücretini karşılar ve FLOP kazandırır; daha küçük tutarı miner'ların çoğu kabul etmiyor (17 Aralık'ta en ucuzları ~1,2 FLOP istiyordu). Günde en çok 3 hibe alındığı için her talepten önce birkaç oturum bitirmek daha çok FLOP getirir.
 - Uzun girdi (0.1.21): araç her oturumda ~16 bin token'lık bir veri tablosu (uydurma veri) gönderir ve ayrıntılı bir analiz ister; yanıt en çok 1024 token. 0.1.26'ten beri 100 farklı görev var (kripto mumları, likidite havuzları, mağaza satışları, güneş santrali, kurye teslimatları, maç istatistikleri, sınav sonuçları, yıldız parlaklığı gibi): her oturum sıradaki görevi alır, tablosu da her seferinde yeniden üretilir; cüzdanlar listeye farklı yerden başlar. Böylece hep aynı soru gönderilmez. Fikir ve görevlerin 19'u malto'nun (@maltokripto) katkısı. 17 Aralık'ta 14B miner'larda iki oturum 2'şer FLOP'la 623 ve 624 bin G_n işledi (~0,0125 voucher); kısa soruyla bu 3–30 bin G_n'di. Tablo, miner'ın kanal hızına ve modelin bağlam sınırına göre kısalabilir (ekranda yazar). Değiştirmek için `--input-tokens` (0 = tablo yok, kısa soru). `--prompt "…"` ile kendi sorunu verirsen tablo gönderilmez.
 - Araç senin sınırını aşmaz; miner daha azını isterse yine `--per-session` kadar öder. Sınırın altında uygun miner yoksa araç en ucuzunu ve gereken sınırı yazar (`miners` da gösterir).
 - İşlem ücretleri bütçeye dahil değildir ve ağın yoğunluğuna göre değişir: sakin zamanda oturum başına ~0,01–0,05 FLOP, yoğunlukta 1 FLOP'u geçebilir (4 Aralık'ta işlem başına ~1 FLOP'a çıktı). FLOP 7 Aralık'ta ücretleri düzelten ağ yükseltmesini (1014049) yaptı: ücret çarpanı artık en fazla 100 kat. 12 Aralık'tan beri çarpan gün içinde sık sık 50 katı geçiyor; 14–16 Aralık'ta çoğunlukla 95–100 kattaydı. Ücretin büyük kısmı kanal açma işleminden gelir; bu işlem ağırdır: 14 Aralık'ta 85–99 katta her oturumda ~0,73–0,84 FLOP tuttu, oturum olmazsa iade işlemi ~0,66–1,35 FLOP daha (kapanışı miner gönderir). Araç harcamaya başlamadan bu iki ücreti yazar, özet satırında da o çalıştırmada ödenen ağ ücretini gösterir. 50 katın üstünde harcamayı tavsiye etmiyoruz: araç o zaman kanal açma ve iade ücretini yazar ve "Yine de devam edilsin mi?" diye sorar; `e` dersen o çalıştırmada 100 kata kadar harcar. `--yes` ile çalışırken 50 katın üstünde harcamaz; yine de harcamak için komutun sonuna `--max-fee-multiplier 100` ekle. Ücret voucher'a da faucet hibesine de sayılmaz. Kanal açma ücreti ödemenin dörtte birini geçerse araç uyarır; `--yes` ile çalışırken o zaman harcamaya başlamaz (yine de harcamak için `--ignore-fees`). Ücretler yüksekken beklemek daha iyi.
@@ -290,7 +290,7 @@ node kfa.mjs spend --keystore ~/Downloads/flop-wallet-XXXX.json --turns 12 --max
 - Bakiye: ağ ücreti 100 kattayken bir oturum toplam ~2 FLOP (ödeme ~1, kanal açma ~0,94). Üç oturum için en az ~7 FLOP olsun; yetmezse araç açabildiği kadarını sürdürür.
 - Bir oturumun olmaması ötekileri etkilemez. Üst üste iki oturum olmazsa araç yeni oturum açmaz, sürenleri bitirip ödetir.
 - Durdurmak: Ctrl+C'ye bir kez basarsan süren oturumların her biri turunu bitirip kapanır ve ödenir; iki kez basarsan hemen çıkar, kanallar sonra `recover --send` ile iade edilir.
-- Neden 3? Günlük 100 FLOP'luk hibe hakkı 100 katlık ücretle ~50 oturuma yeter; 3 oturum bunu gün içinde harcamaya yetiyor. En çok 5 yazabilirsin.
+- Neden 3? Hibe harcadığının 2 katı olduğu için FLOP'u hızlı harcamak bir sonraki hibeyi öne alır; yan yana 3 oturum bunu 3 kat kısaltır. En çok 5 yazabilirsin.
 - Aynı cüzdanla iki pencerede iki `spend` çalıştırma: araç ikincisini başlatmaz. Aynı anda birden çok oturumun yolu `--parallel`.
 
 ### Daha uzun oturum (`--long-window`, 0.1.29)
@@ -337,9 +337,11 @@ Araç her kanalı açmadan önce bilgisayarındaki bir kayıt defterine yazar (`
 
 Yeni sürüm çıkınca araç komutun sonunda "Yeni sürüm var" diye yazar. FLOP ağı güncellenip aracın eski sürümü çalışamazsa da "FLOP ağı güncellendi … Aracı güncelle" der. İkisinde de:
 
-28 Aralık: 0.1.30 yalnız `claim`'i değiştirir: faucet'in ödemeden düşürdüğü talep yarım saat yerine 5 dakikada bırakılır. 0.1.29 da çalışmaya devam eder.
+**31 Aralık: FLOP ağı yeni sürüme geçti (runtime 1014062, TSİ 06:34). 0.1.30 ve önceki sürümler artık işlem yapamaz ("FLOP ağı güncellendi … Aracı güncelle" yazar); 0.1.31'e geçmen gerekiyor.** 0.1.31 FLOP'un yeni SDK'sıyla (0.20.0) çalışır. Yeni ağda yüksek bahşiş sırayı öne alıyor; açılışlar üst üste bloğa giremezse araç hangi `--tip`'i yazacağını söyler.
 
-27 Aralık: 0.1.29 FLOP'un SDK 0.19.0 sürümüyle çalışır ve kanal işlemlerini 32 blok ömürle imzalar (ağ yavaşken açılışların doğrulanamaması yüzünden; aşağıda "Sık karşılaşılanlar"). Ağ aynı (runtime 1014058); 0.1.24 ve sonrası işlem yapmaya devam eder, ama ağ yavaşken açılışları boşa gidebilir.
+28 Aralık: 0.1.30 yalnız `claim`'i değiştirdi: faucet'in ödemeden düşürdüğü talep yarım saat yerine 5 dakikada bırakılır.
+
+27 Aralık: 0.1.29 FLOP'un SDK 0.19.0 sürümüyle çalışır ve kanal işlemlerini 32 blok ömürle imzalar (ağ yavaşken açılışların doğrulanamaması yüzünden; aşağıda "Sık karşılaşılanlar").
 
 21 Aralık: ağ yeni sürüme (runtime 1014058) geçti; 0.1.24 öncesi sürümler artık işlem yapamıyor ("FLOP ağı güncellendi … Aracı güncelle" yazar). 0.1.24 FLOP'un yeni SDK'sıyla (0.18.0) çalışır.
 
@@ -388,7 +390,7 @@ node kfa.mjs --version
 - **"Kanal kapanışı doğrulanamadı"** (`--turns`): bir tur yarıda kaldı ya da miner kapanışı imzalamadı. Kilitli tutar pencere bitince iade edilir: `recover --send` ya da sonraki `spend`.
 - **"Miner yanıt verdi ama ödemeyi zincire yazdığı doğrulanamadı"**: araç kanalı izler; miner öderse oturum sayılır, ödemezse para iade edilir. Kanal kapanıp ödeme FLOPScan'de henüz görünmüyorsa araç bunu yazar; ödeme sonradan görünürse bir sonraki `status`, `claim` ya da `spend` oturumu tamam sayar.
 - **"Faucet vermedi"**: önceki hibeden sonra en az 0,425 FLOP ödeme kesinleşmemiş ya da 24 saatlik sınırlardan birine ulaşılmış olabilir. Bir oturum tamamla, sonra yeniden dene.
-- **"Bu cüzdan faucet'in 24 saatlik hibe sınırına ulaştı"**: bu cüzdan son 24 saatte 100 FLOP'luk sınıra ulaştı (FLOP sınırı 17 Aralık'ta 1000'den 100'e indirdi). Araç bir sonraki talep saatini senin saatinle yazar; o saatten sonra `claim`'i yeniden çalıştır.
+- **"Bu cüzdan faucet'in 24 saatlik hibe sınırına ulaştı"**: bu cüzdan son 24 saatin hibe sınırına ulaştı (31 Aralık'ta 10.000 FLOP; 17 Aralık'ta 100'dü). Araç bir sonraki talep saatini senin saatinle yazar; o saatten sonra `claim`'i yeniden çalıştır.
 - **"Faucet hibe vermedi: … en az 0,425 FLOP kesinleşmiş ödeme görünmüyor"**: önceki hibeden sonra yeterli kesinleşmiş ödeme yok. Önce `spend` ile bir oturum tamamla (yarım kalan varsa `recover --wait`), sonra `claim`.
 - **"… oturumun ödemesi henüz kesinleşmedi"**: miner kapanışı imzalamadığı için ödeme itiraz süresinde bekliyor. Süre dolunca bir sonraki `claim` ya da `spend` bunu kendisi kesinleştirir; beklemek istersen `recover --wait`.
 - **"Faucet'in herkes için ortak günlük sınırı doldu"**: faucet'in toplam günlük bütçesi bitti; senin cüzdanınla ilgisi yok. Yazılan saatten sonra `claim`'i yeniden çalıştır; araç aynı talebi gönderir.
@@ -407,8 +409,8 @@ node kfa.mjs --version
 - **"İsteğinle atlanan miner: … adres (… tanesi aday listesindeydi)"** (0.1.29): atlama listendeki ya da `--skip-miner` ile yazdığın miner'lar; araç onlara istek göndermez, ödeme yapmaz. İkinci sayı 0 ise o adres aracın baktığı listelerin hiçbirinde yok (zaten seçilmezdi; adresi yine de bir kontrol et). Ayrıntı: 7. adımda "Kendi madencin varsa".
 - **"Atlama listesi okunamadı"** (0.1.29): `~/.kriptolia-flop-agent/skip-miners.json` bozulmuş. Araç, atlamasını istediğin miner'ı yanlışlıkla seçmemek için miner seçmeden durur. Dosyayı sil ve miner'ları `skip --add` ile yeniden ekle.
 - **"Uzun pencere açık: …"** (0.1.29): komutta `--long-window` var; oturumların kanalı 7.200 bloğa ya da 3 saate kadar açık kalabilir ve oturum daha uzun sürer. Ayrıntı: 7. adımda "Daha uzun oturum".
-- **"Bahşiş: kanal açma işlemine 0.1000 FLOP eklenir"** (0.1.28): ağ yoğunken bloklar bahşişli işlemlerle doluyor, bahşişsiz bir işlem iki dakikalık süresinde sıra bulamayıp düşüyor (24 Aralık'ta 14 bloğa giren 2.860 işlemin 2.859'u bahşişliydi). Araç bu yüzden kanal açma işlemine 0,1 FLOP bahşiş ekler; bahşiş ağ ücretine ektir, yalnız işlem bloğa girerse ödenir ve özet satırında "Ağ ücretleri"nin içindedir. Daha yükseği işe yaramaz: bir işlemin önceliği bahşişle bir tavana kadar artıyor ve kanal açma işlemi o tavana yaklaşık 0,05 FLOP ile ulaşıyor; üstü sırayı öne almıyor. Yine de başka bir tutar için komutun sonuna `--tip 0.2`, kapatmak için `--tip 0` ekle.
-- **"Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı"** (0.1.28): kanal açma işlemleri bloğa giremiyor. Hiçbir şey ödenmedi, iade edilecek bir şey de yok. Mesajın devamı nedenini söyler: **"bahşişin bloğa girmeye yetmiyor"** diyorsa bahşişi kapatmış ya da çok düşürmüşsün, aracın yazdığı tutarı kullan (`--tip 0.1`). **"bahşişin yeterli"** diyorsa ağ çok sıkışık; bahşişi yükseltmek sırayı öne almaz, 30–60 dakika sonra yeniden çalıştır ya da aracın yazdığı `--rpc` ucunu dene.
+- **"Bahşiş: kanal açma işlemine 0.1000 FLOP eklenir"** (0.1.28): ağ yoğunken bloklar bahşişli işlemlerle doluyor, bahşişsiz bir işlem iki dakikalık süresinde sıra bulamayıp düşüyor (24 Aralık'ta 14 bloğa giren 2.860 işlemin 2.859'u bahşişliydi). Araç bu yüzden kanal açma işlemine 0,1 FLOP bahşiş ekler; bahşiş ağ ücretine ektir, yalnız işlem bloğa girerse ödenir ve özet satırında "Ağ ücretleri"nin içindedir. 31 Aralık'taki ağ güncellemesinden beri daha yüksek bahşiş sırayı öne alıyor, ama 0,1 çoğu zaman yetiyor: o sabah 61 blokta 0,09–0,11 FLOP bahşişli açılışlar ortanca 7 blokta (yaklaşık 14 saniye), 0,2–0,5'lik olanlar 5 blokta girdi. Başka bir tutar için komutun sonuna `--tip 0.2`, kapatmak için `--tip 0` ekle.
+- **"Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı"** (0.1.28): kanal açma işlemleri bloğa giremiyor. Hiçbir şey ödenmedi, iade edilecek bir şey de yok. Mesajın devamı nedenini söyler: **"bahşişin bloğa girmeye yetmiyor"** diyorsa aracın yazdığı tutarı kullan (ör. `--tip 0.2`); araç her seferinde bir öncekinin iki katını önerir, en çok 0,5. **"bahşişin zaten yüksek"** diyorsa ağ çok sıkışık: 30–60 dakika sonra yeniden çalıştır ya da aracın yazdığı `--rpc` ucunu dene.
 - **"Kanal açılmadı (4003: Client error: … State already discarded …)"** (0.1.27 ve öncesi) / **"Kanal açılmadı: önceki bir işlemin kaydı kapatılamadı, çünkü bağlanılan düğüm o saatin bloklarını artık tutmuyor"** (0.1.28): önceki bir çalıştırmada kanal açma işlemin bloğa giremedi ve kaydı açık kaldı; FLOP o kayıt kapanmadan yeni kanal açtırmıyor, kapatmak için gereken eski blokları da resmî düğüm tutmuyor. Hiçbir şey ödenmedi. Komutun sonuna `--rpc wss://flop-testnet-rpc.publicnode.com` ekleyip bir kez çalıştır: o uç eski blokları tutuyor, kayıt kapanır, sonraki çalıştırmalar eskisi gibi gider. 0.1.28 bu kaydı çoğu zaman kendisi kapatır ve "Önceki çalıştırmadan kalan bir kanal açma kaydı kapatıldı" yazar.
 - **"Üst üste 4 kanal açılamadı; hiçbiri ağa gönderilemedi"** (0.1.28): açılışların hiçbiri gönderilmeden durdu (satırlarında nedeni yazar): sorun bahşişte değil, bağlanılan düğümde ya da miner'larda. Hiçbir şey ödenmedi. Birkaç dakika sonra yeniden çalıştır; sürerse aracın yazdığı `--rpc` ucunu ekle.
 - **"… kanalı geç onayladı ya da hazır değildi; 6 saat boyunca seçilmeyecek"**: miner kanalı çok geç onayladı ya da onaydan sonra "hazır değilim" dedi; araç onu 6 saat seçmez.

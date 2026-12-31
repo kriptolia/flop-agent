@@ -1555,12 +1555,12 @@ test("spend: shows the network fee; high fees stop an unattended run, --ignore-f
 
 test("spend: the balance kept back covers the tip of the open and of its refund; --tip 0 keeps back the fees alone", async () => {
   // Fees known: 0.005 to open, 0.008 to refund. With the default tip a session needs its payment (0.05) and
-  // 0.005 + 0.008 + 0.1 + 0.1 kept back; a wallet of 0.2 FLOP opens nothing. Without a tip the same wallet is enough.
+  // 0.005 + 0.008 + 0.1 + 0.2 kept back; a wallet of 0.2 FLOP opens nothing. Without a tip the same wallet is enough.
   const w = world();
   w.api.tx = feeProbe([parseFlop("0.001")]);
   w.chain.balance = parseFlop("0.2");
   const tipped = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1"]);
-  assert.match(tipped.out, /Bakiye yetersiz: 0\.2000 FLOP; bir oturum için ~0\.2630 FLOP gerekir/);
+  assert.match(tipped.out, /Bakiye yetersiz: 0\.2000 FLOP; bir oturum için ~0\.3630 FLOP gerekir/);
   assert.equal(w.calls.some((c) => c[0] === "session"), false, tipped.out);
   const plain = await run(w, ["spend", "--keystore", keystore, "--yes", "--no-github", "--sessions", "1", "--tip", "0"]);
   assert.match(plain.out, /\[1\] Tamam ✓/);
@@ -2334,7 +2334,7 @@ test("recover: a refund that hardly pays for its fee is not sent", async () => {
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 0);
   // Once fees fall it goes out; the refund's own tip counts as part of what it costs (0.1.28).
   w.api.tx = { computeChannel: { timeout: () => ({ paymentInfo: async () => ({ partialFee: (channel.escrow * 76n) / 100n }) }) } };
-  assert.ok(((channel.escrow * 76n) / 100n + parseFlop("0.1")) * 130n > channel.escrow * 100n, "with the default tip it is still not worth it");
+  assert.ok(((channel.escrow * 76n) / 100n + parseFlop("0.2")) * 130n > channel.escrow * 100n, "with the default tip it is still not worth it");
   assert.match((await run(w, ["recover", "--keystore", keystore, "--send"])).out, /göre çok yüksek; iade gönderilmedi/);
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 0);
   const later = await run(w, ["recover", "--keystore", keystore, "--send", "--tip", "0"]);
@@ -4524,9 +4524,9 @@ test("--turns: four opens in a row that never got into a block stop the run with
   assert.equal(code, 0, out);
   assert.equal((out.match(/Kesinleşti: açma işlemi bloğa giremedi/g) ?? []).length, 4);
   assert.equal(new Set(w.longState.opened.map((x) => x.miner)).size, 4, "each on another miner");
-  // The default tip already gives an open the highest priority there is: no word about a higher one.
-  assert.match(out, /Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı\. Ağ şu an çok sıkışık; bahşişin yeterli, daha yükseği sırayı öne almaz\. 30–60 dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc wss:\/\/flop-testnet-rpc\.publicnode\.com ekle\./);
-  assert.doesNotMatch(out, /bahşişin bloğa girmeye yetmiyor/);
+  // Since the network upgrade of 31 December a higher tip goes first: the tool names twice the run's.
+  assert.match(out, /Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı\. Bloklar dolu ve bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip 0\.2 ekleyip tekrar dene\./);
+  assert.doesNotMatch(out, /bahşişin zaten yüksek/);
   assert.doesNotMatch(out, /Ücret boşa gitmesin|cüzdana ~|Tamamlanmayan|Kanal kayıtta/);
   assert.match(out, /Özet: 0 oturum tamam, 0 olmadı\. Harcanan: 0\.0000 FLOP\. Ağ ücretleri: ~0\.0000 FLOP\. Bakiye: 20\.0000 → 20\.0000 FLOP\./);
   assert.equal(w.chain.balance, start);
@@ -4657,7 +4657,7 @@ test("--turns: the channel open carries the default tip of 0.1 FLOP; the run say
   const start = w.chain.balance;
   const { code, out } = await run(w, longArgs());
   assert.equal(code, 0, out);
-  assert.match(out, /Bahşiş: kanal açma işlemine 0\.1000 FLOP eklenir \(ağ ücretine ek\)\. Bloklar doluyken bahşişsiz işlem bloğa giremiyor; ~0\.05 FLOP'un üstündeki bahşiş sırayı öne almaz\. Değiştirmek için komutun sonuna ör\. --tip 0\.2, kapatmak için --tip 0 ekle\./);
+  assert.match(out, /Bahşiş: kanal açma işlemine 0\.1000 FLOP eklenir \(ağ ücretine ek\)\. Bloklar doluyken bahşişsiz işlem bloğa giremiyor; daha yüksek bahşiş sırayı öne alır, ama 0\.1 çoğu zaman yeter\. Değiştirmek için komutun sonuna ör\. --tip 0\.2, kapatmak için --tip 0 ekle\./);
   assert.equal(w.longState.signed.length, 1);
   assert.deepEqual(w.longState.signed[0], { nonce: "7", blockHash: "0xhead", era: "mortal", tip: parseFlop("0.1") }, "what the SDK signs with, and the tip");
   assert.match(out, /Tamam ✓ çok turlu oturum kapandı/);
@@ -4689,7 +4689,7 @@ test("--tip: another amount is used as given, 0 turns the tip off and says so; a
     assert.equal(w.longState.opened.length, 0, "nothing was opened");
   }
   const en = await run(tippingWorld(), longArgs("--lang", "en"));
-  assert.match(en.out, /Tip: 0\.1000 FLOP is added to a channel open \(on top of the network fee\)\. While blocks are full an untipped transaction does not get into one; a tip above ~0\.05 FLOP does not move it further ahead\. To change it add e\.g\. --tip 0\.2 to the command, to turn it off --tip 0\./);
+  assert.match(en.out, /Tip: 0\.1000 FLOP is added to a channel open \(on top of the network fee\)\. While blocks are full an untipped transaction does not get into one; a higher tip moves it further ahead, but 0\.1 is usually enough\. To change it add e\.g\. --tip 0\.2 to the command, to turn it off --tip 0\./);
 });
 
 test("--turns: an open that got into a block with an error paid its fee and its tip", async () => {
@@ -4736,8 +4736,9 @@ test("the tip and the 32-block lifetime reach every transaction the tool sends: 
   assert.equal(w.calls.filter((c) => c[0] === "timeout").length, 1);
   const refund = submitters.at(-1).api.tx.computeChannel.timeout(entry.channelId);
   await refund.signAndSend("pair", () => {});
-  assert.deepEqual(refund.sentWith, { era: 32, tip: parseFlop("0.05") });
-  // A refund is in no hurry: whatever an open carries, it gets 0.1 FLOP at most, and that is what its worth is
+  // A refund takes more of a block than an open: it carries twice the run's tip.
+  assert.deepEqual(refund.sentWith, { era: 32, tip: parseFlop("0.1") });
+  // It is in no hurry, though: whatever an open carries, it gets 0.2 FLOP at most, and that is what its worth is
   // weighed with (a whole FLOP would be more than this channel holds).
   const w2 = tippingWorld(() => longWorld({ failAt: 1 }));
   w2.capacities.set(PRICEY.address, ROOM(w2)); // the first world's miner is out for 6 hours
@@ -4757,7 +4758,7 @@ test("the tip and the 32-block lifetime reach every transaction the tool sends: 
   assert.equal(w2.calls.filter((c) => c[0] === "timeout").length, 1, dear.out);
   const calm = submitters2.at(-1).api.tx.computeChannel.timeout(entry2.channelId);
   await calm.signAndSend("pair", () => {});
-  assert.deepEqual(calm.sentWith, { era: 32, tip: parseFlop("0.1") });
+  assert.deepEqual(calm.sentWith, { era: 32, tip: parseFlop("0.2") });
 });
 
 test("tippedApi: a tip given as a function is asked each time a transaction is built", async () => {
@@ -4775,26 +4776,31 @@ test("tippedApi: a tip given as a function is asked each time a transaction is b
   assert.deepEqual([first.signedWith, second.signedWith, third.signedWith], [{ nonce: "1", tip: parseFlop("0.1") }, { nonce: "2", tip: parseFlop("0.3") }, { nonce: "3" }]);
 });
 
-test("--turns: opens that never get into a block do not make the tool pay more; only a tip under what it takes is said to be too low", async () => {
-  // Sent four times, never in a block: the tip stays what it was. Above the line a higher one buys no place.
+test("--turns: opens that never get into a block do not make the tool pay more; the tool names a higher tip for the next run, up to 0.5", async () => {
+  // Sent four times, never in a block: the tip stays what it was, and the tool names a higher one for the next run.
   const lost = tippingWorld(() => wideWorld({ openLost: () => TIMEOUT_OPEN() }));
   const start = lost.chain.balance;
   const a = await run(lost, longArgs("--sessions", "3", "--budget", "3", "--max-per-session", "1"));
   assert.equal(a.code, 0, a.out);
   assert.deepEqual(lost.longState.signed.map((x) => x.tip), Array(4).fill(parseFlop("0.1")));
   assert.equal(lost.chain.balance, start);
-  assert.match(a.out, /bahşişin yeterli, daha yükseği sırayı öne almaz/);
-  // A tip under the line, or none: that is why they did not get in, and the tool says which amount to use.
+  assert.match(a.out, /bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip 0\.2 ekleyip tekrar dene\./);
+  // A tip under the default, or none: the tool names the default.
   for (const low of ["0", "0.02"]) {
     const w = tippingWorld(() => wideWorld({ openLost: () => TIMEOUT_OPEN() }));
     const r = await run(w, longArgs("--sessions", "3", "--budget", "3", "--max-per-session", "1", "--tip", low));
     assert.match(r.out, /Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı\. Bloklar dolu ve bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip 0\.1 ekleyip tekrar dene\./, `--tip ${low}: ${r.out}`);
   }
-  // A higher one the user named is used as it is, and not called too low.
+  // One the user named is used as it is; twice that is named next, and never more than 0.5.
   const high = tippingWorld(() => wideWorld({ openLost: () => TIMEOUT_OPEN() }));
   const c = await run(high, longArgs("--sessions", "3", "--budget", "3", "--max-per-session", "1", "--tip", "0.4"));
   assert.deepEqual(high.longState.signed.map((x) => x.tip), Array(4).fill(parseFlop("0.4")));
-  assert.match(c.out, /bahşişin yeterli, daha yükseği sırayı öne almaz/);
+  assert.match(c.out, /bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip 0\.5 ekleyip tekrar dene\./);
+  // From 0.5 on the tool asks for no higher one: the network is what holds the opens up.
+  const top = tippingWorld(() => wideWorld({ openLost: () => TIMEOUT_OPEN() }));
+  const d = await run(top, longArgs("--sessions", "3", "--budget", "3", "--max-per-session", "1", "--tip", "0.5"));
+  assert.match(d.out, /Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı\. Ağ şu an çok sıkışık; bahşişin zaten yüksek\. 30–60 dakika sonra tekrar dene; sürerse başka bir uç için komutun sonuna --rpc wss:\/\/flop-testnet-rpc\.publicnode\.com ekle\./);
+  assert.doesNotMatch(d.out, /bahşişin bloğa girmeye yetmiyor/);
 });
 
 test("the summary tells a grant that arrived unasked from the fees also when the opens carried a tip", async () => {
@@ -4953,7 +4959,7 @@ test("--turns: an open that never got into a block is settled in the SDK's journ
   assert.equal(spends.length, 4);
   assert.deepEqual(spends.map((e) => e.status), ["dead", "dead", "dead", "dead"], "none is left for a later run");
   assert.equal(w.longState.reconciles, 4, "once after each era was waited out");
-  assert.match(out, /Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı\. Ağ şu an çok sıkışık/);
+  assert.match(out, /Üst üste 4 kanal açılamadı; hiçbirinde ödeme ya da ücret çıkmadı\. Bloklar dolu ve bahşişin bloğa girmeye yetmiyor: komutun sonuna --tip 0\.2/);
 });
 
 test("--turns: four opens in a row that were not even sent stop the run without blaming full blocks", async () => {

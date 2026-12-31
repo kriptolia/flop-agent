@@ -956,7 +956,7 @@ test("0.1.29: the new options are known, and their words are there in both langu
     assert.notEqual(tr(key), en(key), `${key} is said in each language`);
   }
   for (const t of [tr, en]) {
-    const usage = t("usage", { version: "0.1.30" });
+    const usage = t("usage", { version: "0.1.31" });
     assert.match(usage, /^  skip {5}\S/m);
     assert.match(usage, /^  --skip-miner <\w+> +miners, spend: /m);
     assert.match(usage, /^  --long-window +spend: /m);

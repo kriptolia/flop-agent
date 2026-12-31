@@ -24,7 +24,7 @@ import {
 } from "./lib.mjs";
 import { taskAt, taskOffset, taskSummary, followUpsFor, warmUpFor, estimateTokens } from "./tasks.mjs";
 
-export const VERSION = "0.1.30";
+export const VERSION = "0.1.31";
 const RPC_DEFAULT = "wss://testnet.flop.network";
 // Community WebSocket endpoints, tried in this order only when the official one does not connect and no --rpc was
 // given (the official one dropped about a third of its connections from 20 December). The SDK refuses any chain but
@@ -76,25 +76,28 @@ const FIXED = 10n ** 18n; // FixedU128 scale of the fee multiplier
 // FLOP's SDK opens no new session above 50x by default; we do not recommend spending above it either.
 const RECOMMENDED_FEE_CEILING_RAW = 50n * FIXED;
 // The tip the tool adds to a channel open. When the network is busy its blocks fill with tipped transactions and one
-// without a tip waits out its two minutes in the pool: on 24 December 2,859 of the 2,860 transactions in 14 blocks
-// carried a tip, and nine of our eleven untipped opens never got into a block; three tipped ones were final within a
-// minute. How much it takes is no auction: a transaction's priority is (tip + 1) × how many of its kind fit a block,
-// kept in 64 bits, so it stops growing at 2^64. A plain channel open (397 fit) is there with 0.047 FLOP; the lowest
-// tips that got into blocks that day sat right at the line of their own kind (0.054 for the miners' evidence, 0.108
-// for a settlement), and the opens waiting in the pool carried the same tips as the ones that got in. Above the line a
-// tip buys nothing more. So the default is twice the line,
-// and more is the user's to say with --tip (ENOUGH_TIP: from here on the tool does not suggest a higher one).
+// without a tip waits out its life in the pool (24 December: 2,859 of the 2,860 transactions in 14 blocks carried a tip,
+// and nine of our eleven untipped opens never got into a block). Until the network upgrade of 31 December (runtime
+// 1014062) a tip above 0.047 FLOP moved an open no further ahead: its priority was kept in 64 bits and stopped there.
+// Since then a larger tip does go first, weighed against how much of a block the call takes. Measured that morning over
+// 61 blocks: opens with 0.09 to 0.11 FLOP got in after 7 blocks in the median, nine in ten within 12; with 0.2 to 0.5
+// after 5. So the default stays, and a run whose opens do not get in is told a higher one, up to ENOUGH_TIP.
 const DEFAULT_TIP = "0.1";
-const ENOUGH_TIP = "0.05";
+const ENOUGH_TIP = "0.5";
 const MAX_TIP = "1";
-// A refund gets at most this, whatever --tip says: one that does not get into a block costs nothing and goes out
-// again in the next run, and a large tip would make the refund of a small channel never worth sending.
-const REFUND_TIP = "0.1";
+// A refund takes more of a block than an open, so it needs more to go equally far ahead: of 422 refunds that got into a
+// block that morning the lowest tip was 0.108, and a tenth had less than 0.17. It gets twice the run's tip and at most
+// this: one that does not get in costs nothing and goes out again in the next run, and a large tip would make the refund
+// of a small channel never worth sending.
+const REFUND_TIP = "0.2";
 let txTipRaw = 0n; // this run's tip on a channel open, from --tip
-const refundTip = () => minBig(txTipRaw, parseFlop(REFUND_TIP));
+const refundTip = () => minBig(txTipRaw * 2n, parseFlop(REFUND_TIP));
 const shortFlop = (raw) => formatFlop(raw, 2).replace(/\.?0+$/, "");
-/** The tip to name when opens do not get into a block and the run's is under what it takes; null when it is enough. */
-const moreTip = () => (txTipRaw < parseFlop(ENOUGH_TIP) ? DEFAULT_TIP : null);
+/** The tip to name when opens do not get into a block: the default, else twice the run's; null when that is high already. */
+const moreTip = () => {
+  if (txTipRaw >= parseFlop(ENOUGH_TIP)) return null;
+  return txTipRaw < parseFlop(DEFAULT_TIP) ? DEFAULT_TIP : shortFlop(minBig(txTipRaw * 2n, parseFlop(ENOUGH_TIP)));
+};
 
 /** --tip: the FLOP added as a tip to a channel open; 0 turns tips off. */
 function tipOption(opts, t) {
@@ -3732,7 +3735,7 @@ async function spendWith(opts, t, lang, s, prompts, useTable, long, stop) {
     const fees = await feesNow();
     if (fees !== null) log(t("feeNow", { open: formatFlop(fees.open, 4), refund: formatFlop(fees.refund, 4) }));
     if (txTipRaw <= 0n) log(t("tipOff"));
-    else log(t("tipNote", { tip: formatFlop(txTipRaw, 4), enough: ENOUGH_TIP }));
+    else log(t("tipNote", { tip: formatFlop(txTipRaw, 4), usual: DEFAULT_TIP }));
     // Above the fee ceiling (50x unless --max-fee-multiplier says otherwise) the SDK opens no session. We do not
     // recommend spending there: an attended run says so with the fee and asks; a "yes" lifts the ceiling to the
     // runtime's 100x cap for this run. An unattended run (--yes) does not go on unless the user set the ceiling.
